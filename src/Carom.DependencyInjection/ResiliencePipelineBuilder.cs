@@ -74,18 +74,38 @@ namespace Carom.DependencyInjection
         }
 
         /// <summary>
-        /// Adds timeout strategy.
+        /// Adds timeout strategy. A call that is not done when the timeout passes fails with
+        /// <see cref="TimeoutException"/>.
+        /// An async action is handed a token that is cancelled at the timeout. An action that
+        /// takes no token, or ignores the one it gets, is abandoned, not stopped: the caller
+        /// gets the <see cref="TimeoutException"/> on time, and the action keeps running in the
+        /// background to its own end. Its side effects still happen, its result is dropped, and
+        /// an exception it throws later is observed and discarded. A synchronous action cannot
+        /// be cancelled and is abandoned the same way. A retry added before this timeout can
+        /// start the next try while an abandoned one is still running.
         /// </summary>
-        /// <param name="timeout">The timeout duration.</param>
+        /// <param name="timeout">The timeout duration. Must be positive and at most int.MaxValue milliseconds.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is zero, negative
+        /// (<see cref="System.Threading.Timeout.InfiniteTimeSpan"/> included) or longer than
+        /// int.MaxValue milliseconds.</exception>
         public ResiliencePipelineBuilder AddTimeout(TimeSpan timeout)
         {
+            // Same rule and message as Bounce.WithTimeout.
+            if (timeout <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            // Task.Wait, which the synchronous path uses, takes at most int.MaxValue milliseconds.
+            if (timeout.TotalMilliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout cannot exceed int.MaxValue milliseconds");
             _strategies.Add(new TimeoutStrategy(timeout));
             return this;
         }
 
         /// <summary>
         /// Adds fallback strategy for the specified result type.
+        /// It applies only to an action whose result type is exactly <typeparamref name="TResult"/>.
+        /// A void action, or an action with another result type, has no value the fallback
+        /// could stand in for, so its failure reaches the caller.
         /// </summary>
         /// <typeparam name="TResult">The result type to provide fallback for.</typeparam>
         /// <param name="fallback">Function that provides the fallback value given the exception.</param>

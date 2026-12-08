@@ -37,6 +37,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Carom.Http` now references `Carom.Extensions`, which it needs for `Cushion`.
 
+### Changed - Carom.DependencyInjection
+
+- `ResiliencePipelineBuilder.AddTimeout` throws `ArgumentOutOfRangeException` for a timeout that
+  is zero, negative (`Timeout.InfiniteTimeSpan` included) or longer than `int.MaxValue`
+  milliseconds. Zero and negative values get the rule and the message `Bounce.WithTimeout` has.
+  These values used to be accepted and then failed calls: the infinite value ran the action and
+  then threw `TimeoutException`, the others threw `ArgumentOutOfRangeException` on each call
+  (a value over the limit on each synchronous call).
+  Who is affected: code that passes such a value, for example `Timeout.InfiniteTimeSpan` from
+  configuration to mean no timeout, now fails when the pipeline is built. Leave `AddTimeout`
+  out for no timeout.
+- A pipeline with `AddTimeout` no longer waits for the action once the timeout has passed or the
+  caller's token is cancelled. See the first entry under Fixed.
+  Who is affected: async callers that counted on `ExecuteAsync` not returning until the action
+  had finished or unwound. The action can still be running when the call throws.
+
+### Fixed - Carom.DependencyInjection
+
+- `AddTimeout` did not time out an async action that takes no token or ignores the one it gets.
+  The call waited for the action however long it ran, forever for one that hangs. It now fails
+  with `TimeoutException` at the timeout. The action is abandoned, not stopped, the way
+  `Carom.ShotAsync` abandons one under `Bounce.WithTimeout`: it keeps running in the background
+  to its own end, its side effects still happen, its result is dropped, and an exception it
+  throws later is observed and discarded. A retry added before the timeout can start the next
+  try while the abandoned one is still running. Cancelling the caller's token ends such a call
+  with `OperationCanceledException` in the same way.
+- A fallback added with `AddFallback<int>` swallowed the failure of a void action run through
+  the same pipeline (`Execute(Action)` and both void `ExecuteAsync` overloads), because void
+  actions ran as `int` inside the pipeline. The caller saw a normal return and a retry added
+  before the fallback never retried. A fallback now applies only to an action whose result
+  type is exactly its own. The failure of a void action reaches the caller.
+
 ## [2.1.0] - 2026-11-14
 
 ### Added

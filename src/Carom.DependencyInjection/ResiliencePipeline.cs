@@ -54,16 +54,18 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Executes a void action through the resilience pipeline.
+        /// A fallback added with AddFallback does not apply: the action has no result,
+        /// so a failure reaches the caller.
         /// </summary>
         /// <param name="action">The action to execute.</param>
         public void Execute(Action action)
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            Execute(() =>
+            Execute<NoResult?>(() =>
             {
                 action();
-                return 0;
+                return null;
             });
         }
 
@@ -93,6 +95,9 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Executes an async action through the resilience pipeline.
+        /// The action takes no token, so a timeout or cancellation abandons the running
+        /// operation rather than cancelling it; the work keeps running in the background.
+        /// Use the Func of CancellationToken overload to have the operation cancelled.
         /// </summary>
         /// <typeparam name="T">The return type.</typeparam>
         /// <param name="action">The async action to execute (without CancellationToken).</param>
@@ -105,6 +110,8 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Executes an async void action through the resilience pipeline.
+        /// A fallback added with AddFallback does not apply: the action has no result,
+        /// so a failure reaches the caller.
         /// </summary>
         /// <param name="action">The async action to execute.</param>
         /// <param name="ct">Cancellation token.</param>
@@ -112,15 +119,20 @@ namespace Carom.DependencyInjection
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            await ExecuteAsync(async token =>
+            await ExecuteAsync<NoResult?>(async token =>
             {
                 await action(token).ConfigureAwait(false);
-                return 0;
+                return null;
             }, ct).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Executes an async void action through the resilience pipeline.
+        /// A fallback added with AddFallback does not apply: the action has no result,
+        /// so a failure reaches the caller.
+        /// The action takes no token, so a timeout or cancellation abandons the running
+        /// operation rather than cancelling it; the work keeps running in the background.
+        /// Use the Func of CancellationToken overload to have the operation cancelled.
         /// </summary>
         /// <param name="action">The async action to execute (without CancellationToken).</param>
         /// <param name="ct">Cancellation token.</param>
@@ -128,6 +140,17 @@ namespace Carom.DependencyInjection
         {
             return ExecuteAsync(_ => action(), ct);
         }
+    }
+
+    /// <summary>
+    /// The result type the void overloads run under. No caller can name it, so a fallback
+    /// registered for a result type never matches an action that has no result. A class,
+    /// always null: the runtime caches the completed task for a null reference, so the async
+    /// void overloads allocate what they did when they ran under int.
+    /// </summary>
+    internal sealed class NoResult
+    {
+        private NoResult() { }
     }
 
     /// <summary>
@@ -252,9 +275,27 @@ namespace Carom.DependencyInjection
 
             try
             {
-                var result = await action(cts.Token).ConfigureAwait(false);
-                // Backstop for actions that ignore the token and overrun. It does
-                // not stop the work, it only guarantees the caller is told.
+                var task = action(cts.Token);
+
+                // An action that takes no token, or ignores the one it gets, would be awaited
+                // to its own end, however long that is. Race it against the deadline, as core
+                // ShotAsync does. An action that has already finished skips the race.
+                if (!task.IsCompleted)
+                {
+                    var first = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, cts.Token)).ConfigureAwait(false);
+                    if (first != task)
+                    {
+                        // The action is left running. Nothing awaits it any more, so observe
+                        // a later failure here or it surfaces as an UnobservedTaskException.
+                        ObserveAbandoned(task);
+                        ct.ThrowIfCancellationRequested();
+                        throw new TimeoutException($"Operation timed out after {_timeout.TotalMilliseconds}ms");
+                    }
+                }
+
+                var result = await task.ConfigureAwait(false);
+                // Backstop for an action that finished on its own just past the deadline. It
+                // does not stop the work, it only guarantees the caller is told.
                 if (ExceededBudget(started))
                 {
                     throw new TimeoutException($"Operation timed out after {_timeout.TotalMilliseconds}ms");
@@ -267,6 +308,15 @@ namespace Carom.DependencyInjection
             {
                 throw new TimeoutException($"Operation timed out after {_timeout.TotalMilliseconds}ms");
             }
+        }
+
+        private static void ObserveAbandoned(Task task)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         // True when the elapsed monotonic time since started exceeds the budget.
