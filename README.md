@@ -26,7 +26,7 @@ Sizes are the Release-built assemblies. Tests fail if the core grows past 28KB o
 |---------|------|---------|
 | **Carom** | 27KB | Core retry + timeout |
 | **Carom.Extensions** | 59.5KB | Circuit Breaker, Fallback, Bulkhead, Rate Limiting |
-| **Carom.Http** | 19KB | HTTP integration (retry, Retry-After, safe resends, breaker per host) |
+| **Carom.Http** | 27KB | HTTP integration (retry, Retry-After, safe resends, breaker per host) |
 | **Carom.DependencyInjection** | 21.5KB | Named resilience pipelines for `IServiceCollection` |
 | **Carom.AspNetCore** | 8.5KB | ASP.NET Core health checks |
 | **Carom.EntityFramework** | 9.5KB | EF Core retry |
