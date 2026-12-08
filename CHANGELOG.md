@@ -40,18 +40,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed - Carom.DependencyInjection
 
 - `ResiliencePipelineBuilder.AddTimeout` throws `ArgumentOutOfRangeException` for a timeout that
-  is zero, negative (`Timeout.InfiniteTimeSpan` included) or longer than `int.MaxValue`
-  milliseconds. Zero and negative values get the rule and the message `Bounce.WithTimeout` has.
-  These values used to be accepted and then failed calls: the infinite value ran the action and
-  then threw `TimeoutException`, the others threw `ArgumentOutOfRangeException` on each call
-  (a value over the limit on each synchronous call).
+  is zero, negative (`Timeout.InfiniteTimeSpan` included), shorter than 1 millisecond or longer
+  than `int.MaxValue` milliseconds, counted in whole milliseconds. Zero and negative values get
+  the rule and the message `Bounce.WithTimeout` has. These values used to be accepted and then
+  failed calls. Zero, the infinite value and the negative values between them threw
+  `TimeoutException` on each call, in most cases after running the action. Other negative
+  values threw `ArgumentOutOfRangeException` on each call. A positive value under 1 millisecond
+  failed each synchronous call with `TimeoutException`, and some async calls. A value over the
+  limit threw `ArgumentOutOfRangeException` on each synchronous call.
   Who is affected: code that passes such a value, for example `Timeout.InfiniteTimeSpan` from
   configuration to mean no timeout, now fails when the pipeline is built. Leave `AddTimeout`
-  out for no timeout.
+  out for no timeout. A timeout between about 25 and 49.7 days worked for async calls on
+  .NET 8 and is now rejected too, because the same pipeline could not serve a synchronous call.
 - A pipeline with `AddTimeout` no longer waits for the action once the timeout has passed or the
   caller's token is cancelled. See the first entry under Fixed.
   Who is affected: async callers that counted on `ExecuteAsync` not returning until the action
-  had finished or unwound. The action can still be running when the call throws.
+  had finished or unwound. The action can still be running when the call throws. This reaches
+  a bulkhead added before the timeout: it frees its slot when the call ends, so more actions
+  than its limit can run at once (five under a limit of one, in five calls with a 50 ms timeout
+  and a 500 ms action). Add the timeout first and the bulkhead after it to keep the limit.
+- A pipeline with `AddTimeout` does not start the action when the caller's token is already
+  cancelled. The call throws `TaskCanceledException`. A pipeline with a retry before the timeout
+  already did not start it, and throws the retry's `OperationCanceledException` as before.
+  Who is affected: callers that pass a cancelled token to `ExecuteAsync`. The action used to
+  run, and an action that ignored the token returned its result.
+- With `AddTimeout`, a call ended by the caller's token throws `TaskCanceledException`, the type
+  an action that honours its token with `Task.Delay` or `HttpClient` throws. An action that
+  throws another `OperationCanceledException` of its own, or a retry added before the timeout,
+  can still get there first, as before.
+  Who is affected: nobody who catches `OperationCanceledException` or, for such an action,
+  `TaskCanceledException`. The `CancellationToken` on the exception is the caller's when the
+  timeout ends the call and the pipeline's internal one when the action does.
 
 ### Fixed - Carom.DependencyInjection
 
@@ -62,9 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to its own end, its side effects still happen, its result is dropped, and an exception it
   throws later is observed and discarded. A retry added before the timeout can start the next
   try while the abandoned one is still running. Cancelling the caller's token ends such a call
-  with `OperationCanceledException` in the same way. That end is delivered on the thread that
-  calls `Cancel`, so it does not wait for a free thread pool thread, unless that thread has a
-  `SynchronizationContext`. The timeout itself is a timer and needs a pool thread to fire.
+  in the same way. The caller is resumed on a thread pool thread, as before, so the end of the
+  call needs a free pool thread to reach it.
 - A fallback added with `AddFallback<int>` swallowed the failure of a void action run through
   the same pipeline (`Execute(Action)` and both void `ExecuteAsync` overloads), because void
   actions ran as `int` inside the pipeline. The caller saw a normal return and a retry added

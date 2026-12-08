@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Carom.DependencyInjection;
+using Carom.Extensions;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -36,7 +37,8 @@ namespace Carom.DependencyInjection.Tests
     /// guard is there so a broken deadline fails the test instead of hanging the run, and it
     /// fires from a thread of its own, so it does not need the thread pool either.
     ///
-    /// The caller cancellation tests use no timer and no pool thread at all.
+    /// The caller cancellation tests use no timer. The end of a cancelled call reaches the
+    /// caller on a pool thread, as on any await, so they wait for it behind the same guard.
     ///
     /// No action here holds a thread. A parked action only awaits, and every one is released
     /// when its test ends.
@@ -46,6 +48,9 @@ namespace Carom.DependencyInjection.Tests
     {
         private static readonly TimeSpan Deadline = TimeSpan.FromMilliseconds(50);
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
+
+        // How long a caller's continuation waits for its action to unwind before giving up.
+        private static readonly TimeSpan Unwind = TimeSpan.FromSeconds(5);
 
         private readonly ConcurrentBag<TaskCompletionSource<int>> _parked = new ConcurrentBag<TaskCompletionSource<int>>();
 
@@ -71,16 +76,64 @@ namespace Carom.DependencyInjection.Tests
         private static ResiliencePipeline LongTimeoutPipeline() =>
             new ResiliencePipelineBuilder("timeout-caller").AddTimeout(TimeSpan.FromSeconds(30)).Build();
 
-        private static async Task<TimeoutException> AssertTimesOut(Task call)
+        // Fails if the call is still running when the guard fires.
+        private static async Task AssertEnds(Task call)
         {
             using (var guard = new Watchdog(Guard))
             {
                 Assert.Same(call, await Task.WhenAny(call, guard.Fired));
             }
+        }
+
+        private static async Task<TimeoutException> AssertTimesOut(Task call)
+        {
+            await AssertEnds(call);
             var ex = await Assert.ThrowsAsync<TimeoutException>(() => call);
             Assert.Equal("Operation timed out after 50ms", ex.Message);
             return ex;
         }
+
+        private static async Task<TaskCanceledException> AssertCancelled(Task call)
+        {
+            await AssertEnds(call);
+            return await Assert.ThrowsAsync<TaskCanceledException>(() => call);
+        }
+
+        // Cancels from a thread of its own and returns when Cancel has. The test thread carries
+        // the runner's SynchronizationContext, which changes where an await may resume. A plain
+        // thread is what a timer or an aborted request gives a caller.
+        private static void CancelFromAPlainThread(CancellationTokenSource cts)
+        {
+            var canceller = new Thread(() => cts.Cancel());
+            canceller.Start();
+            canceller.Join();
+        }
+
+        // A caller's catch block that waits for its action to unwind, as a continuation that
+        // runs where the call ends. Were the caller resumed inside Cancel() or inside the
+        // deadline timer, ahead of the action's own callbacks on the token, the action could
+        // not hear of the cancellation until this returned, and the wait would run out.
+        private static Task<bool> WaitForTheActionWhereTheCallEnds(Task call, ManualResetEventSlim unwound) =>
+            call.ContinueWith(
+                _ => unwound.Wait(Unwind),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+        // An action that honours its token and says when it has unwound.
+        private static Func<CancellationToken, Task<int>> HonoursItsToken(ManualResetEventSlim unwound) =>
+            async token =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    unwound.Set();
+                }
+                return 1;
+            };
 
         // Completes Fired after the given time unless disposed first. A thread, not Task.Delay:
         // a timer could not fire with the pool blocked, and the test would hang instead of fail.
@@ -213,40 +266,124 @@ namespace Carom.DependencyInjection.Tests
         }
 
         [Fact]
+        public async Task A_bulkhead_after_the_timeout_keeps_its_slot_while_an_abandoned_action_runs()
+        {
+            var pipeline = new ResiliencePipelineBuilder("timeout-bulkhead")
+                .AddTimeout(Deadline)
+                .AddBulkhead("timeout-bulkhead-" + Guid.NewGuid(), maxConcurrency: 1)
+                .Build();
+            var started = 0;
+            Func<Task<int>> action = () =>
+            {
+                Interlocked.Increment(ref started);
+                return Parked();
+            };
+
+            await AssertTimesOut(pipeline.ExecuteAsync(action));
+
+            // The first action was abandoned and is still running, so its slot is still taken.
+            await Assert.ThrowsAsync<CompartmentFullException>(() => pipeline.ExecuteAsync(action));
+            Assert.Equal(1, Volatile.Read(ref started));
+        }
+
+        [Fact]
+        public async Task A_bulkhead_before_the_timeout_frees_its_slot_at_the_timeout()
+        {
+            var pipeline = new ResiliencePipelineBuilder("bulkhead-timeout")
+                .AddBulkhead("bulkhead-timeout-" + Guid.NewGuid(), maxConcurrency: 1)
+                .AddTimeout(Deadline)
+                .Build();
+            var started = 0;
+            Func<Task<int>> action = () =>
+            {
+                Interlocked.Increment(ref started);
+                return Parked();
+            };
+
+            await AssertTimesOut(pipeline.ExecuteAsync(action));
+
+            // The first action is still running, and the second is started beside it.
+            await AssertTimesOut(pipeline.ExecuteAsync(action));
+            Assert.Equal(2, Volatile.Read(ref started));
+        }
+
+        [Fact]
         public async Task Caller_cancellation_ends_a_call_whose_action_takes_no_token()
         {
             using var cts = new CancellationTokenSource();
             var call = LongTimeoutPipeline().ExecuteAsync(() => Parked(), cts.Token);
             Assert.False(call.IsCompleted);
 
-            // Cancel from a thread of its own. The test thread carries the runner's
-            // SynchronizationContext, and an await never resumes inline on such a thread.
-            // A plain thread shows the rule the strategy keeps: the call is over when Cancel
-            // returns, told on the cancelling thread, with no thread pool thread involved.
-            var canceller = new Thread(() => cts.Cancel());
-            canceller.Start();
-            canceller.Join();
+            CancelFromAPlainThread(cts);
 
-            Assert.True(call.IsCompleted);
-            var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => call);
+            var ex = await AssertCancelled(call);
             Assert.Equal(cts.Token, ex.CancellationToken);
         }
 
         [Fact]
-        public async Task A_token_cancelled_before_the_call_ends_it_before_ExecuteAsync_returns()
+        public async Task Caller_cancellation_of_an_action_that_honours_its_token_throws_TaskCanceledException()
+        {
+            // The action's own TaskCanceledException and the strategy's race to the caller.
+            // Either way the caller gets the one type.
+            using var cts = new CancellationTokenSource();
+            var call = LongTimeoutPipeline().ExecuteAsync(async token =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return 1;
+            }, cts.Token);
+
+            CancelFromAPlainThread(cts);
+
+            await AssertCancelled(call);
+        }
+
+        [Fact]
+        public async Task The_timeout_cancels_the_action_without_waiting_for_the_caller()
+        {
+            var unwound = new ManualResetEventSlim();
+
+            var call = TimeoutPipeline().ExecuteAsync(HonoursItsToken(unwound));
+
+            Assert.True(await WaitForTheActionWhereTheCallEnds(call, unwound));
+            await AssertTimesOut(call);
+        }
+
+        [Fact]
+        public async Task Caller_cancellation_cancels_the_action_without_waiting_for_the_caller()
+        {
+            var unwound = new ManualResetEventSlim();
+            using var cts = new CancellationTokenSource();
+
+            var call = LongTimeoutPipeline().ExecuteAsync(HonoursItsToken(unwound), cts.Token);
+            var caller = WaitForTheActionWhereTheCallEnds(call, unwound);
+            CancelFromAPlainThread(cts);
+
+            Assert.True(await caller);
+            await AssertCancelled(call);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task A_token_cancelled_before_the_call_never_starts_the_action(bool actionEndsAtOnce)
         {
             using var cts = new CancellationTokenSource();
             cts.Cancel();
+            var started = 0;
 
-            var call = LongTimeoutPipeline().ExecuteAsync(() => Parked(), cts.Token);
+            var call = LongTimeoutPipeline().ExecuteAsync(() =>
+            {
+                Interlocked.Increment(ref started);
+                return actionEndsAtOnce ? Task.FromResult(1) : Parked();
+            }, cts.Token);
 
-            Assert.True(call.IsCompleted);
-            var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => call);
+            var ex = await AssertCancelled(call);
             Assert.Equal(cts.Token, ex.CancellationToken);
+            Assert.Equal(0, Volatile.Read(ref started));
         }
 
         [Fact]
-        public async Task A_token_cancelled_while_the_action_starts_ends_the_call_before_ExecuteAsync_returns()
+        public async Task A_token_cancelled_while_the_action_starts_ends_the_call()
         {
             // The cancel lands after the strategy has linked its token source to the caller's
             // token and before it starts to wait for the action.
@@ -258,8 +395,7 @@ namespace Carom.DependencyInjection.Tests
                 return Parked();
             }, cts.Token);
 
-            Assert.True(call.IsCompleted);
-            var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => call);
+            var ex = await AssertCancelled(call);
             Assert.Equal(cts.Token, ex.CancellationToken);
         }
 
@@ -291,21 +427,55 @@ namespace Carom.DependencyInjection.Tests
             Assert.Equal(core.Message, pipeline.Message);
         }
 
-        [Fact]
-        public void AddTimeout_takes_at_most_int_MaxValue_milliseconds()
+        [Theory]
+        [InlineData(1L)]
+        [InlineData(TimeSpan.TicksPerMillisecond / 2)]
+        [InlineData(TimeSpan.TicksPerMillisecond - 1)]
+        public void AddTimeout_rejects_a_timeout_shorter_than_one_millisecond(long ticks)
         {
-            // Task.Wait, which the synchronous path uses, takes no more than this.
-            var longest = TimeSpan.FromMilliseconds(int.MaxValue);
+            // The runtime drops the part of a timeout under a millisecond, so these would be
+            // a timeout of zero.
+            var builder = new ResiliencePipelineBuilder("t");
+
+            var ex = Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddTimeout(TimeSpan.FromTicks(ticks)));
+
+            Assert.Equal("timeout", ex.ParamName);
+            Assert.StartsWith("Timeout must be at least 1 millisecond", ex.Message);
+        }
+
+        [Fact]
+        public void AddTimeout_takes_one_millisecond()
+        {
+            new ResiliencePipelineBuilder("t").AddTimeout(TimeSpan.FromMilliseconds(1)).Build();
+        }
+
+        [Theory]
+        [InlineData(0L)]
+        [InlineData(1L)]
+        [InlineData(TimeSpan.TicksPerMillisecond - 1)]
+        public void AddTimeout_takes_int_MaxValue_whole_milliseconds(long ticksOver)
+        {
+            // Task.Wait, which the synchronous path uses, takes no more than this. It counts
+            // whole milliseconds, so a fraction over the limit still fits.
+            var longest = TimeSpan.FromMilliseconds(int.MaxValue) + TimeSpan.FromTicks(ticksOver);
 
             var pipeline = new ResiliencePipelineBuilder("t").AddTimeout(longest).Build();
-            Assert.Equal(1, pipeline.Execute(() => 1));
 
-            foreach (var tooLong in new[] { longest + TimeSpan.FromMilliseconds(1), TimeSpan.FromDays(30), TimeSpan.MaxValue })
-            {
-                var ex = Assert.Throws<ArgumentOutOfRangeException>(
-                    () => new ResiliencePipelineBuilder("t").AddTimeout(tooLong));
-                Assert.Equal("timeout", ex.ParamName);
-            }
+            Assert.Equal(1, pipeline.Execute(() => 1));
+        }
+
+        [Theory]
+        [InlineData((int.MaxValue + 1L) * TimeSpan.TicksPerMillisecond)]
+        [InlineData(30 * TimeSpan.TicksPerDay)]
+        [InlineData(long.MaxValue)]                  // TimeSpan.MaxValue
+        public void AddTimeout_rejects_more_than_int_MaxValue_milliseconds(long ticks)
+        {
+            var builder = new ResiliencePipelineBuilder("t");
+
+            var ex = Assert.Throws<ArgumentOutOfRangeException>(() => builder.AddTimeout(TimeSpan.FromTicks(ticks)));
+
+            Assert.Equal("timeout", ex.ParamName);
+            Assert.StartsWith("Timeout cannot exceed int.MaxValue milliseconds", ex.Message);
         }
 
         [Fact]

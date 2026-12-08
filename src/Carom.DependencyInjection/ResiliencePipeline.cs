@@ -269,6 +269,9 @@ namespace Carom.DependencyInjection
 
         public async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct)
         {
+            // As core ShotAsync: a call that is cancelled before it starts never runs the action.
+            if (ct.IsCancellationRequested) throw Cancelled(ct);
+
             var started = _timestamp();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(_timeout);
@@ -283,11 +286,11 @@ namespace Carom.DependencyInjection
                 // skips the race.
                 if (!task.IsCompleted)
                 {
-                    // A registration, not Task.Delay(-1, token) as in core ShotAsync: a cancelled
-                    // Task.Delay hands its continuations to the thread pool, so the caller would
-                    // hear nothing until a pool thread is free. This completes on the thread
-                    // that cancels. The registration goes when cts is disposed.
-                    var cancelled = new TaskCompletionSource<bool>();
+                    // The caller is resumed on a thread pool thread, never inside Cancel() or the
+                    // deadline timer: the action's own callbacks on this token run after this
+                    // one, and they must not wait for the caller's code. The registration goes
+                    // when cts is disposed.
+                    var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     cts.Token.Register(static s => ((TaskCompletionSource<bool>)s!).TrySetResult(true), cancelled);
 
                     var first = await Task.WhenAny(task, cancelled.Task).ConfigureAwait(false);
@@ -296,7 +299,7 @@ namespace Carom.DependencyInjection
                         // The action is left running. Nothing awaits it any more, so observe
                         // a later failure here or it surfaces as an UnobservedTaskException.
                         ObserveAbandoned(task);
-                        ct.ThrowIfCancellationRequested();
+                        if (ct.IsCancellationRequested) throw Cancelled(ct);
                         throw new TimeoutException($"Operation timed out after {_timeout.TotalMilliseconds}ms");
                     }
                 }
@@ -317,6 +320,12 @@ namespace Carom.DependencyInjection
                 throw new TimeoutException($"Operation timed out after {_timeout.TotalMilliseconds}ms");
             }
         }
+
+        // What the caller gets when its own token ends the call. TaskCanceledException is the
+        // type an action that honours its token most often throws (Task.Delay, HttpClient), so
+        // a caller's catch does not depend on which of the two ended the call first.
+        private static TaskCanceledException Cancelled(CancellationToken ct) =>
+            new TaskCanceledException(Task.FromCanceled(ct));
 
         private static void ObserveAbandoned(Task task)
         {
