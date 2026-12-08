@@ -74,18 +74,52 @@ namespace Carom.DependencyInjection
         }
 
         /// <summary>
-        /// Adds timeout strategy.
+        /// Adds timeout strategy. A call that is not done when the timeout passes fails with
+        /// <see cref="TimeoutException"/>.
+        /// An async action is handed a token that is cancelled at the timeout. An action that
+        /// takes no token, or ignores the one it gets, is abandoned, not stopped: the caller
+        /// gets the <see cref="TimeoutException"/> on time, and the action keeps running in the
+        /// background to its own end. Its side effects still happen, its result is dropped, and
+        /// an exception it throws later is observed and discarded. A synchronous action cannot
+        /// be cancelled and is abandoned the same way.
+        /// Order matters for what is added before this timeout, because the call ends while an
+        /// abandoned action is still running. A retry added before it can start the next try
+        /// beside the abandoned one. A bulkhead added before it frees its slot at the timeout,
+        /// so more actions than its limit can run at once. Add the timeout first and the
+        /// bulkhead after it to keep the limit.
+        /// A call ended by the caller's token throws an <see cref="OperationCanceledException"/>:
+        /// a <see cref="System.Threading.Tasks.TaskCanceledException"/> from this timeout, unless
+        /// the action or a retry added before it gets there first with its own. If the token is
+        /// cancelled before the call, the action is not started.
         /// </summary>
-        /// <param name="timeout">The timeout duration.</param>
+        /// <param name="timeout">The timeout duration. At least 1 millisecond and at most
+        /// int.MaxValue milliseconds, counted in whole milliseconds.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is zero, negative
+        /// (<see cref="System.Threading.Timeout.InfiniteTimeSpan"/> included), shorter than
+        /// 1 millisecond or longer than int.MaxValue milliseconds.</exception>
         public ResiliencePipelineBuilder AddTimeout(TimeSpan timeout)
         {
+            // Same rule and message as Bounce.WithTimeout.
+            if (timeout <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            // The runtime counts a timeout in whole milliseconds and drops the rest, so anything
+            // under 1 ms is a timeout of zero.
+            var milliseconds = (long)timeout.TotalMilliseconds;
+            if (milliseconds < 1)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be at least 1 millisecond");
+            // Task.Wait, which the synchronous path uses, takes at most int.MaxValue milliseconds.
+            if (milliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout cannot exceed int.MaxValue milliseconds");
             _strategies.Add(new TimeoutStrategy(timeout));
             return this;
         }
 
         /// <summary>
         /// Adds fallback strategy for the specified result type.
+        /// It applies only to an action whose result type is exactly <typeparamref name="TResult"/>.
+        /// A void action, or an action with another result type, has no value the fallback
+        /// could stand in for, so its failure reaches the caller.
         /// </summary>
         /// <typeparam name="TResult">The result type to provide fallback for.</typeparam>
         /// <param name="fallback">Function that provides the fallback value given the exception.</param>
