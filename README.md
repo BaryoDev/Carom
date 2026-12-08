@@ -26,7 +26,7 @@ Sizes are the Release-built assemblies. Tests fail if the core grows past 28KB o
 |---------|------|---------|
 | **Carom** | 27KB | Core retry + timeout |
 | **Carom.Extensions** | 59.5KB | Circuit Breaker, Fallback, Bulkhead, Rate Limiting |
-| **Carom.Http** | 19KB | HTTP integration (retry, Retry-After, safe resends, breaker per host) |
+| **Carom.Http** | 27KB | HTTP integration (retry, Retry-After, safe resends, breaker per host) |
 | **Carom.DependencyInjection** | 21.5KB | Named resilience pipelines for `IServiceCollection` |
 | **Carom.AspNetCore** | 8.5KB | ASP.NET Core health checks |
 | **Carom.EntityFramework** | 9.5KB | EF Core retry |
@@ -167,6 +167,39 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   The netstandard2.0 build has no `HttpRequestError` and keeps the old rule: every
   `HttpRequestException` is retried, and a POST is sent once. The typed `AllowResend` key is
   net8.0 only (the package ships netstandard2.0 and net8.0); on netstandard2.0 set `request.Properties[CaromHttpHandler.AllowResendOptionName]`.
+- A request that can be retried needs a body that can be sent again. A body that is exactly a
+  `ByteArrayContent`, a `StringContent` or a `FormUrlEncodedContent` (on net8.0 also a
+  `ReadOnlyMemoryContent`), or a `MultipartContent` or `MultipartFormDataContent` made only of
+  those, is sent again as it is. Any other body, a subclass of those types included, is loaded into
+  the content's own buffer first, up to `MaxRetryBufferBytes` (default 1 MiB, from 0 to
+  `int.MaxValue`). A body with a declared length over the bound is sent once. One with no declared
+  length that turns out to be over it fails the call.
+- The wait for that load ends when the caller's token is cancelled or the Bounce timeout runs out,
+  and the time it took comes out of the Bounce timeout. What a content does on the caller's thread
+  before its first wait cannot be cut short, but its time comes out of the Bounce timeout as well.
+  If the load is still running when the wait ends, the handler disposes the request content. That
+  ends the read for a stream that stops when it is disposed, and any later use of the content
+  throws `ObjectDisposedException` instead of sending part of a body. The handler does not send
+  that content again, also when its `Dispose` threw and the read ended well later. A load that
+  finished in time leaves the content as it is, and a token that is already cancelled starts no
+  read.
+- A content that is still loading is not loaded a second time. A second send of it waits for the
+  same read, and fails if that read is given up. That holds for two threads that send one content
+  at the same moment too.
+- A stream that ignores `Dispose` keeps its read after the call has ended. That read runs until the
+  stream ends or fails. It holds a buffer for up to `MaxRetryBufferBytes` of body plus one copy
+  buffer of about 128 KiB. The bound counts the bytes of the body, not the memory that holds them:
+  on .NET 8 the buffer grows by doubling, so for a body of unknown length it can be larger than
+  the bytes read (measured: 1,280 KiB for 720 to 960 KiB of body under the default 1 MiB bound). A
+  declared `Content-Length` within the bound is allocated whole before the first byte arrives, and
+  nothing caps how many such reads can be left. Do not read such a stream again while that read
+  runs, through a new content either: the two reads split the body between them, and the handler
+  cannot see that.
+- Known limit: one case can still send a short body. It needs all three of these: the stream
+  ignores `Dispose`, the caller rewinds it into a new `StreamContent` while the old read is still
+  waiting, and the upload is chunked (no `Content-Length`). The request then goes out with part of
+  the body and the server can answer 200. A stream that stops when it is disposed, such as
+  `FileStream` or `NetworkStream`, is not affected: the resend throws `ObjectDisposedException`.
 - `Carom.Http` now depends on `Carom.Extensions` for `Cushion`.
 
 ### Fallback
