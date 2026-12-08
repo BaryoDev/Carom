@@ -171,6 +171,52 @@ public class CaromHttpHandlerFeatureTests
         Assert.Same(response.Gone, first);
     }
 
+    // A forward-only body is not resendable, so a POST that carries one takes the send-once path.
+    private static HttpRequestMessage PostStream() => new(HttpMethod.Post, Url)
+    {
+        Content = new StreamContent(new ForwardOnlyStream(Encoding.UTF8.GetBytes("payload")))
+    };
+
+    // The same as above for a response that is not a transient status, and for the send-once
+    // path. Measured before the fix with an inner handler that ignores its token: the caller got
+    // TimeoutRejectedException and the late response was never disposed.
+    [Theory]
+    [InlineData(false, HttpStatusCode.OK)]
+    [InlineData(true, HttpStatusCode.OK)]
+    [InlineData(true, HttpStatusCode.ServiceUnavailable)]
+    public async Task Any_response_that_arrives_after_the_timeout_gave_up_is_disposed(
+        bool sentOnce, HttpStatusCode status)
+    {
+        var late = new TaskCompletionSource<HttpResponseMessage>();
+        var inner = new ScriptedHandler((_, _) => late.Task);
+        var handler = new CaromHttpHandler(inner, Quick(0).WithTimeout(TimeSpan.FromMilliseconds(100)));
+
+        await Assert.ThrowsAsync<TimeoutRejectedException>(
+            () => Send(handler, sentOnce ? PostStream() : Get()));
+
+        var response = new TrackedResponse(status, "late");
+        late.SetResult(response);
+
+        var first = await Task.WhenAny(response.Gone, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.Same(response.Gone, first);
+    }
+
+    // The control for the test above: a response that is in time is the caller's, body readable.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_response_that_arrives_in_time_is_handed_back_undisposed(bool sentOnce)
+    {
+        var inner = ScriptedHandler.Statuses(_ => HttpStatusCode.OK);
+        var handler = new CaromHttpHandler(inner, Quick(0).WithTimeout(TimeSpan.FromSeconds(60)));
+
+        var response = await Send(handler, sentOnce ? PostStream() : Get());
+
+        var tracked = Assert.IsType<TrackedResponse>(response);
+        Assert.False(tracked.Disposed);
+        Assert.Equal("body 1", await response.Content.ReadAsStringAsync());
+    }
+
     [Fact]
     public async Task A_post_that_timed_out_is_not_resent_unless_marked()
     {
