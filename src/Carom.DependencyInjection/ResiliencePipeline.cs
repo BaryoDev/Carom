@@ -278,11 +278,19 @@ namespace Carom.DependencyInjection
                 var task = action(cts.Token);
 
                 // An action that takes no token, or ignores the one it gets, would be awaited
-                // to its own end, however long that is. Race it against the deadline, as core
-                // ShotAsync does. An action that has already finished skips the race.
+                // to its own end, however long that is. Race it against the token, which the
+                // deadline and the caller both cancel. An action that has already finished
+                // skips the race.
                 if (!task.IsCompleted)
                 {
-                    var first = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, cts.Token)).ConfigureAwait(false);
+                    // A registration, not Task.Delay(-1, token) as in core ShotAsync: a cancelled
+                    // Task.Delay hands its continuations to the thread pool, so the caller would
+                    // hear nothing until a pool thread is free. This completes on the thread
+                    // that cancels. The registration goes when cts is disposed.
+                    var cancelled = new TaskCompletionSource<bool>();
+                    cts.Token.Register(static s => ((TaskCompletionSource<bool>)s!).TrySetResult(true), cancelled);
+
+                    var first = await Task.WhenAny(task, cancelled.Task).ConfigureAwait(false);
                     if (first != task)
                     {
                         // The action is left running. Nothing awaits it any more, so observe

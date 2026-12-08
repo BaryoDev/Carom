@@ -62,7 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to its own end, its side effects still happen, its result is dropped, and an exception it
   throws later is observed and discarded. A retry added before the timeout can start the next
   try while the abandoned one is still running. Cancelling the caller's token ends such a call
-  with `OperationCanceledException` in the same way.
+  with `OperationCanceledException` in the same way. That end is delivered on the thread that
+  calls `Cancel`, so it does not wait for a free thread pool thread, unless that thread has a
+  `SynchronizationContext`. The timeout itself is a timer and needs a pool thread to fire.
 - A fallback added with `AddFallback<int>` swallowed the failure of a void action run through
   the same pipeline (`Execute(Action)` and both void `ExecuteAsync` overloads), because void
   actions ran as `int` inside the pipeline. The caller saw a normal return and a retry added
