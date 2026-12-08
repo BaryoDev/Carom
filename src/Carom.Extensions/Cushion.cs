@@ -53,6 +53,23 @@ namespace Carom.Extensions
         internal static bool DefaultShouldTrip(Exception ex) =>
             ex is TimeoutRejectedException || ex is not OperationCanceledException;
 
+        // Only called from catch blocks. A predicate that throws is treated as if no
+        // predicate were set for that exception, so the default decides and plain
+        // cancellation still cannot open the circuit. The predicate's exception must
+        // not replace the caller's, and on the half-open probe it must not skip the
+        // transition out of HalfOpen.
+        private bool TripsOn(Exception ex)
+        {
+            try
+            {
+                return (ShouldTrip ?? DefaultShouldTrip)(ex);
+            }
+            catch
+            {
+                return DefaultShouldTrip(ex);
+            }
+        }
+
         // Injectable monotonic clock, set through CushionBuilder.WithClock; null
         // means Stopwatch.GetTimestamp.
         internal Func<long>? Timestamp { get; }
@@ -131,30 +148,12 @@ namespace Carom.Extensions
             if (action == null) throw new ArgumentNullException(nameof(action));
             var state = CushionStore.GetOrCreate(ServiceKey, this);
 
-            // Fast path: circuit closed
-            if (state.State == CircuitState.Closed)
-            {
-                try
-                {
-                    var result = action();
-                    state.RecordSuccess();
-                    return result;
-                }
-                catch (Exception ex)
-                {
-                    // Only exceptions the predicate blames on the dependency count.
-                    if ((ShouldTrip ?? DefaultShouldTrip)(ex) && state.RecordFailureAndTryOpen(FailureThreshold))
-                    {
-                        // Raised once per closed-to-open transition, not per failure.
-                        var onOpened = CaromHooks.OnCircuitOpened;
-                        if (onOpened != null) CaromHooks.Invoke(onOpened, new CircuitOpenedSignal(ServiceKey));
-                    }
-                    throw;
-                }
-            }
+            // One decision per call. A closed circuit is decided by this single read,
+            // an open one by the read after the Open block.
+            var current = state.State;
 
             // Circuit open: check if we can attempt reset
-            if (state.State == CircuitState.Open)
+            if (current == CircuitState.Open)
             {
                 if (state.CanAttemptReset(HalfOpenDelay))
                 {
@@ -166,25 +165,36 @@ namespace Carom.Extensions
                         return ExecuteHalfOpenTest(state, action);
                     }
                     // Lost the race - another thread is testing
-                    // Fall through to check if still open
                 }
 
-                // Still open or lost the race
-                if (state.State == CircuitState.Open)
-                {
-                    throw new CircuitOpenException(ServiceKey);
-                }
+                // Not this caller's probe. Another caller's probe may have closed the
+                // circuit since the first read, so read once more and decide on that.
+                current = state.State;
             }
 
-            // Half-open: only the thread that transitioned should execute
-            // Other threads arriving here should be rejected
-            if (state.State == CircuitState.HalfOpen)
+            // Open, or half-open with another caller holding the probe: reject
+            if (current != CircuitState.Closed)
             {
-                // If we're here without having won the transition, reject
                 throw new CircuitOpenException(ServiceKey);
             }
 
-            throw new InvalidOperationException($"Invalid circuit state: {state.State}");
+            try
+            {
+                var result = action();
+                state.RecordSuccess();
+                return result;
+            }
+            catch (Exception ex)
+            {
+                // Only exceptions the predicate blames on the dependency count.
+                if (TripsOn(ex) && state.RecordFailureAndTryOpen(FailureThreshold))
+                {
+                    // Raised once per closed-to-open transition, not per failure.
+                    var onOpened = CaromHooks.OnCircuitOpened;
+                    if (onOpened != null) CaromHooks.Invoke(onOpened, new CircuitOpenedSignal(ServiceKey));
+                }
+                throw;
+            }
         }
 
         /// <summary>
@@ -200,7 +210,7 @@ namespace Carom.Extensions
             }
             catch (Exception ex)
             {
-                if ((ShouldTrip ?? DefaultShouldTrip)(ex))
+                if (TripsOn(ex))
                 {
                     state.Open(); // Failed probe: dependency still bad, reopen
                 }
@@ -224,30 +234,11 @@ namespace Carom.Extensions
             if (action == null) throw new ArgumentNullException(nameof(action));
             var state = CushionStore.GetOrCreate(ServiceKey, this);
 
-            // Fast path: circuit closed
-            if (state.State == CircuitState.Closed)
-            {
-                try
-                {
-                    var result = await action().ConfigureAwait(false);
-                    state.RecordSuccess();
-                    return result;
-                }
-                catch (Exception ex)
-                {
-                    // Only exceptions the predicate blames on the dependency count.
-                    if ((ShouldTrip ?? DefaultShouldTrip)(ex) && state.RecordFailureAndTryOpen(FailureThreshold))
-                    {
-                        // Raised once per closed-to-open transition, not per failure.
-                        var onOpened = CaromHooks.OnCircuitOpened;
-                        if (onOpened != null) CaromHooks.Invoke(onOpened, new CircuitOpenedSignal(ServiceKey));
-                    }
-                    throw;
-                }
-            }
+            // One decision per call. See Execute.
+            var current = state.State;
 
             // Circuit open: check if we can attempt reset
-            if (state.State == CircuitState.Open)
+            if (current == CircuitState.Open)
             {
                 if (state.CanAttemptReset(HalfOpenDelay))
                 {
@@ -259,25 +250,35 @@ namespace Carom.Extensions
                         return await ExecuteHalfOpenTestAsync(state, action).ConfigureAwait(false);
                     }
                     // Lost the race - another thread is testing
-                    // Fall through to check if still open
                 }
 
-                // Still open or lost the race
-                if (state.State == CircuitState.Open)
-                {
-                    throw new CircuitOpenException(ServiceKey);
-                }
+                // Not this caller's probe: read once more and decide on that.
+                current = state.State;
             }
 
-            // Half-open: only the thread that transitioned should execute
-            // Other threads arriving here should be rejected
-            if (state.State == CircuitState.HalfOpen)
+            // Open, or half-open with another caller holding the probe: reject
+            if (current != CircuitState.Closed)
             {
-                // If we're here without having won the transition, reject
                 throw new CircuitOpenException(ServiceKey);
             }
 
-            throw new InvalidOperationException($"Invalid circuit state: {state.State}");
+            try
+            {
+                var result = await action().ConfigureAwait(false);
+                state.RecordSuccess();
+                return result;
+            }
+            catch (Exception ex)
+            {
+                // Only exceptions the predicate blames on the dependency count.
+                if (TripsOn(ex) && state.RecordFailureAndTryOpen(FailureThreshold))
+                {
+                    // Raised once per closed-to-open transition, not per failure.
+                    var onOpened = CaromHooks.OnCircuitOpened;
+                    if (onOpened != null) CaromHooks.Invoke(onOpened, new CircuitOpenedSignal(ServiceKey));
+                }
+                throw;
+            }
         }
 
         /// <summary>
@@ -305,7 +306,7 @@ namespace Carom.Extensions
             }
             catch (Exception ex)
             {
-                if ((ShouldTrip ?? DefaultShouldTrip)(ex))
+                if (TripsOn(ex))
                 {
                     state.Open(); // Failed probe: dependency still bad, reopen
                 }
@@ -369,6 +370,9 @@ namespace Carom.Extensions
         /// calling code cannot open the circuit for a healthy dependency.
         /// Default: everything except OperationCanceledException, but a Bounce
         /// timeout (TimeoutRejectedException) counts as a failure.
+        /// A predicate that throws is treated as if no predicate were set for that
+        /// exception: the default decides, and the caller still gets its own
+        /// exception, not the predicate's.
         /// </summary>
         public CushionBuilder When(Func<Exception, bool> predicate)
         {
