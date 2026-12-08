@@ -175,12 +175,14 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   `int.MaxValue`). A body with a declared length over the bound is sent once. One with no declared
   length that turns out to be over it fails the call.
 - The wait for that load ends when the caller's token is cancelled or the Bounce timeout runs out,
-  and the time it took comes out of the Bounce timeout. If the load is still running when the wait
-  ends, the handler disposes the request content. That ends the read for a stream that stops when
-  it is disposed, and any later use of the content throws `ObjectDisposedException` instead of
-  sending part of a body. The handler does not send that content again, also when its `Dispose`
-  threw and the read ended well later. A load that finished in time leaves the content as it is,
-  and a token that is already cancelled starts no read.
+  and the time it took comes out of the Bounce timeout. What a content does on the caller's thread
+  before its first wait cannot be cut short, but its time comes out of the Bounce timeout as well.
+  If the load is still running when the wait ends, the handler disposes the request content. That
+  ends the read for a stream that stops when it is disposed, and any later use of the content
+  throws `ObjectDisposedException` instead of sending part of a body. The handler does not send
+  that content again, also when its `Dispose` threw and the read ended well later. A load that
+  finished in time leaves the content as it is, and a token that is already cancelled starts no
+  read.
 - A content that is still loading is not loaded a second time. A second send of it waits for the
   same read, and fails if that read is given up. That holds for two threads that send one content
   at the same moment too.

@@ -39,7 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the `Bounce` timeout started, so a slow or never-ending body held the call past the
   caller's token, `HttpClient.Timeout` and `Bounce.WithTimeout`. The wait now ends when the token
   is cancelled or the Bounce timeout runs out, and the time the body took comes out of that
-  timeout. A token that is already cancelled starts no read.
+  timeout. What a content does on the caller's thread before its first wait cannot be cut short,
+  but its time comes out of that timeout as well. A token that is already cancelled starts no
+  read.
 - When that wait ends while the body is still being read, the handler disposes the request
   content. `HttpContent.LoadIntoBufferAsync` has no token to pass to the stream on netstandard2.0
   or net8.0, so disposing is what ends the read, for a stream that stops when it is disposed. Any

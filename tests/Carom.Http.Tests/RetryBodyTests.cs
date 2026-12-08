@@ -271,6 +271,14 @@ public class RetryBodyTests
 
         public void Fail(Exception error) => _read.TrySetException(error);
 
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+
         public override bool CanSeek => false;
         public override bool CanRead => true;
         public override bool CanWrite => false;
@@ -1043,6 +1051,76 @@ public class RetryBodyTests
         Assert.Equal(HttpStatusCode.OK, (await first!).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await second!).StatusCode);
         Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+    }
+
+    /// <summary>
+    /// The time a serializer takes before its first wait comes out of the wait for the body.
+    /// </summary>
+    /// <remarks>
+    /// LoadIntoBufferAsync runs the serializer on the caller's thread until it first waits, and
+    /// only then is there a task to wait for. On the handler's clock that part takes all but one
+    /// second of a 60 second timeout here, and the body never arrives, so the wait is cut after
+    /// one second. Measured before with real time, a 500 ms timeout and a serializer that held
+    /// its caller for 400 ms: the call ended after 910 ms. With the full timeout for the wait
+    /// this test would run 60 seconds and the guard would fail it.
+    /// </remarks>
+    [Fact]
+    public async Task Time_the_serializer_takes_before_its_first_wait_comes_out_of_the_wait_for_the_body()
+    {
+        long now = 0;
+        var inner = new RecordingHandler(failFirst: 0);
+        var timeout = TimeSpan.FromSeconds(60);
+        var handler = new CaromHttpHandler(inner, Bounce.Times(2).WithTimeout(timeout))
+        {
+            Timestamp = () => Volatile.Read(ref now)
+        };
+        using var invoker = new HttpMessageInvoker(handler);
+        var body = new DoomedStream(() => Volatile.Write(ref now, 59 * Stopwatch.Frequency));
+        var content = new StreamContent(body);
+        HttpRequestMessage Request() => new(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        var call = invoker.SendAsync(Request(), CancellationToken.None);
+
+        await Within(call);
+        var ex = await Assert.ThrowsAsync<TimeoutRejectedException>(() => call);
+        Assert.Equal(timeout, ex.Timeout);
+        Assert.True(body.Disposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => invoker.SendAsync(Request(), CancellationToken.None));
+        Assert.Equal(0, inner.Calls);
+    }
+
+    /// <summary>
+    /// A serializer that uses up the timeout before its first wait leaves no wait at all: the
+    /// read is given up at once, as it is when the wait runs out.
+    /// </summary>
+    /// <remarks>
+    /// The last row is there because a remainder under a millisecond sets a zero timer.
+    /// </remarks>
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(0.5)]
+    public async Task A_serializer_that_uses_up_the_bounce_timeout_leaves_no_wait_for_the_body(double millisecondsLeft)
+    {
+        long now = 0;
+        var afterTheSerializer = 60 * Stopwatch.Frequency - (long)(millisecondsLeft * Stopwatch.Frequency / 1000);
+        var inner = new RecordingHandler(failFirst: 0);
+        var timeout = TimeSpan.FromSeconds(60);
+        var handler = new CaromHttpHandler(inner, Bounce.Times(2).WithTimeout(timeout))
+        {
+            Timestamp = () => Volatile.Read(ref now)
+        };
+        using var invoker = new HttpMessageInvoker(handler);
+        var body = new DoomedStream(() => Volatile.Write(ref now, afterTheSerializer));
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new StreamContent(body) };
+
+        // Nothing is waited for, so the call is over by the time SendAsync returns.
+        var call = invoker.SendAsync(request, CancellationToken.None);
+        Assert.True(call.IsCompleted);
+
+        var ex = await Assert.ThrowsAsync<TimeoutRejectedException>(() => call);
+        Assert.Equal(timeout, ex.Timeout);
+        Assert.True(body.Disposed);
+        Assert.Equal(0, inner.Calls);
     }
 
     /// <summary>

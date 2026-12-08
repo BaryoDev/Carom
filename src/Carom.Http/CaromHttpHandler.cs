@@ -103,14 +103,16 @@ namespace Carom.Http
         /// content.
         ///
         /// That call takes no token, so the handler stops waiting for it when the caller's token is
-        /// cancelled or the Bounce timeout runs out. If the load is still running then, the handler
-        /// disposes the content. That ends the read for a stream that stops when it is disposed, and
-        /// any later use of the content throws <see cref="ObjectDisposedException"/> instead of
-        /// sending part of a body. The handler does not send that content again, also when its
-        /// Dispose threw and the read ended well later. A load that finished in time leaves the
-        /// content as it is. A token that is already cancelled starts no read. A content that is
-        /// still loading is not loaded a second time: a second send of it waits for the same read,
-        /// and fails if that read is given up.
+        /// cancelled or the Bounce timeout runs out. What a content does on the caller's thread
+        /// before its first wait cannot be cut short, but its time comes out of the Bounce timeout
+        /// as well. If the load is still running when the wait ends, the handler disposes the
+        /// content. That ends the read for a stream that stops when it is disposed, and any later
+        /// use of the content throws <see cref="ObjectDisposedException"/> instead of sending part
+        /// of a body. The handler does not send that content again, also when its Dispose threw and
+        /// the read ended well later. A load that finished in time leaves the content as it is. A
+        /// token that is already cancelled starts no read. A content that is still loading is not
+        /// loaded a second time: a second send of it waits for the same read, and fails if that
+        /// read is given up.
         ///
         /// A stream that ignores Dispose keeps its read. That read runs until the stream ends or
         /// fails. It holds up to this many bytes plus one copy buffer of about 128 KiB, a declared
@@ -292,7 +294,8 @@ namespace Carom.Http
             var started = Now();
             try
             {
-                await BufferAsync(request.Content!, limit, cancellationToken, out var loading).ConfigureAwait(false);
+                await BufferAsync(request.Content!, limit, started, cancellationToken, out var loading)
+                    .ConfigureAwait(false);
 
                 // This send may have waited on a read that another send then gave up on. The read
                 // can still end well, for a stream that ignores Dispose, but the content is gone.
@@ -318,7 +321,7 @@ namespace Carom.Http
             TimeSpan? left = null;
             if (_config.Timeout is TimeSpan timeout)
             {
-                var rest = timeout - TimeSpan.FromSeconds((Now() - started) / (double)Stopwatch.Frequency);
+                var rest = LeftOf(timeout, started);
                 if (rest < TimeSpan.FromMilliseconds(1))
                 {
                     throw new TimeoutRejectedException(timeout);
@@ -398,6 +401,10 @@ namespace Carom.Http
 
         private long Now() => Timestamp is Func<long> seam ? seam() : Stopwatch.GetTimestamp();
 
+        // What is left of a timeout that has been running since the given timestamp.
+        private TimeSpan LeftOf(TimeSpan timeout, long started) =>
+            timeout - TimeSpan.FromSeconds((Now() - started) / (double)Stopwatch.Frequency);
+
         // Contents whose load has not finished. Keyed weakly, so an entry goes with its content.
         private static readonly ConditionalWeakTable<HttpContent, Loading> Loads =
             new ConditionalWeakTable<HttpContent, Loading>();
@@ -413,7 +420,7 @@ namespace Carom.Http
         // so a read that does not finish at once is raced against the caller's token and the Bounce
         // timeout.
         private Task BufferAsync(
-            HttpContent content, long limit, CancellationToken cancellationToken, out Loading? loading)
+            HttpContent content, long limit, long started, CancellationToken cancellationToken, out Loading? loading)
         {
             Task load;
 
@@ -460,7 +467,7 @@ namespace Carom.Http
                 return load;
             }
 
-            return RaceAsync(content, load, loading, cancellationToken);
+            return RaceAsync(content, load, loading, started, cancellationToken);
         }
 
         private static ObjectDisposedException Disposed(HttpContent content) =>
@@ -469,7 +476,7 @@ namespace Carom.Http
                 "The request content was disposed when the read of its body was given up.");
 
         private async Task RaceAsync(
-            HttpContent content, Task load, Loading loading, CancellationToken cancellationToken)
+            HttpContent content, Task load, Loading loading, long started, CancellationToken cancellationToken)
         {
             // Core looks at the failure of a read it gives up on. It never sees a read it did not
             // start to wait for, when the token is cancelled first, so that is looked at here.
@@ -479,32 +486,66 @@ namespace Carom.Http
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
 
+            // The wait gets what is left of the Bounce timeout, not all of it. LoadIntoBufferAsync
+            // runs the content's serializer on the caller's thread up to its first wait, and only
+            // then is there a read to wait for, so that time has already gone. Under a millisecond
+            // counts as none left, as it does for the send.
             var once = Bounce.Times(0);
-            if (_config.Timeout is TimeSpan timeout) once = once.WithTimeout(timeout);
+            TimeSpan? left = null;
+            if (_config.Timeout is TimeSpan timeout)
+            {
+                var rest = LeftOf(timeout, started);
+                if (rest < TimeSpan.FromMilliseconds(1))
+                {
+                    if (!load.IsCompleted)
+                    {
+                        GiveUp(content, loading);
+                    }
+
+                    throw new TimeoutRejectedException(timeout);
+                }
+
+                left = rest;
+                once = once.WithTimeout(rest);
+            }
 
             try
             {
                 await Carom.ShotAsync(() => load, once, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!load.IsCompleted)
+            catch (OperationCanceledException ex)
             {
-                // The wait is over and the read is not. Left alone it would go on reading the
-                // caller's stream, and a second send of the same body would share the stream with
-                // it and could put half a body on the wire. Disposing the content ends the read for
-                // a stream that stops when it is disposed, and makes every later use of the content
-                // throw. A load that had finished is not touched.
-                Volatile.Write(ref loading.GivenUp, true);
-
-                try
+                if (!load.IsCompleted)
                 {
-                    content.Dispose();
+                    GiveUp(content, loading);
                 }
-                catch (Exception)
+
+                if (ex is TimeoutRejectedException cut && left == cut.Timeout)
                 {
-                    // The call ends with its cancellation whatever Dispose does.
+                    // Report the timeout that was configured, not what the serializer left of it.
+                    throw new TimeoutRejectedException(_config.Timeout!.Value);
                 }
 
                 throw;
+            }
+        }
+
+        // The wait is over and the read is not. Left alone it would go on reading the caller's
+        // stream, and a second send of the same body would share the stream with it and could put
+        // half a body on the wire. Disposing the content ends the read for a stream that stops when
+        // it is disposed, and makes every later use of the content throw. A load that had finished
+        // is never given up.
+        private static void GiveUp(HttpContent content, Loading loading)
+        {
+            Volatile.Write(ref loading.GivenUp, true);
+
+            try
+            {
+                content.Dispose();
+            }
+            catch (Exception)
+            {
+                // The call ends with its cancellation whatever Dispose does.
             }
         }
 
