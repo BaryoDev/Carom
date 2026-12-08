@@ -4,8 +4,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Carom.Extensions;
@@ -81,7 +83,8 @@ namespace Carom.Http
 
         /// <summary>
         /// The largest request body, in bytes, that will be buffered so a retry can re-send it.
-        /// Defaults to 1 MiB. A body larger than this is sent once, without retries.
+        /// Defaults to 1 MiB. A body larger than this is sent once, without retries. Must be
+        /// between 0 and <see cref="int.MaxValue"/>. Zero buffers no body.
         /// </summary>
         /// <remarks>
         /// A retried request re-sends the same message, so its body has to be replayable, and making
@@ -90,8 +93,47 @@ namespace Carom.Http
         ///
         /// Over the bound the request is sent once rather than refused. Retry is an optimisation and
         /// a large body is a reason to skip it, not a reason to fail the call.
+        ///
+        /// A body that is exactly a <see cref="ByteArrayContent"/>, a <see cref="StringContent"/> or a
+        /// <see cref="FormUrlEncodedContent"/> (on net8.0 also a <c>ReadOnlyMemoryContent</c>), or a
+        /// <see cref="MultipartContent"/> or <see cref="MultipartFormDataContent"/> made only of
+        /// those, is sent again as it is and is not copied. Any other body, a subclass of those
+        /// types included, is loaded into its own buffer with
+        /// <see cref="HttpContent.LoadIntoBufferAsync(long)"/>, so the request keeps the caller's
+        /// content.
+        ///
+        /// That call takes no token, so the handler stops waiting for it when the caller's token is
+        /// cancelled or the Bounce timeout runs out. If the load is still running then, the handler
+        /// disposes the content. That ends the read for a stream that stops when it is disposed, and
+        /// any later use of the content throws <see cref="ObjectDisposedException"/> instead of
+        /// sending part of a body. A load that finished in time leaves the content as it is. A token
+        /// that is already cancelled starts no read. A content that is still loading is not loaded
+        /// a second time: a second send of it waits for the same read, and fails if that read is
+        /// given up.
+        ///
+        /// A stream that ignores Dispose keeps its read. That read runs until the stream ends or
+        /// fails. It holds up to this many bytes plus one copy buffer of about 128 KiB, a declared
+        /// Content-Length within the bound is allocated whole before the first byte arrives, and
+        /// nothing caps how many such reads can be left. Do not read such a stream again while
+        /// that read runs, through a new content either: the two reads split the body between
+        /// them, and the handler cannot see that.
         /// </remarks>
-        public long MaxRetryBufferBytes { get; set; } = 1024 * 1024;
+        public long MaxRetryBufferBytes
+        {
+            get => _maxRetryBufferBytes;
+            set
+            {
+                if (value < 0 || value > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value), "MaxRetryBufferBytes must be between 0 and int.MaxValue");
+                }
+
+                _maxRetryBufferBytes = value;
+            }
+        }
+
+        private long _maxRetryBufferBytes = 1024 * 1024;
 
         /// <summary>
         /// The name of the request option that marks one request as safe to resend. Set it to true
@@ -162,6 +204,9 @@ namespace Carom.Http
         // Test seam for reading an HTTP-date Retry-After against a fixed time.
         internal Func<DateTimeOffset>? Clock { get; set; }
 
+        // Test seam for the time the body took to buffer, in Stopwatch ticks.
+        internal Func<long>? Timestamp { get; set; }
+
         /// <inheritdoc />
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -195,15 +240,15 @@ namespace Carom.Http
             // body and the server answers it. Measured before fixing, with a forward-only stream:
             // two calls, bodies ["payload", ""].
             //
-            // Bounded, and a body over the bound is sent once rather than refused. LoadIntoBufferAsync
-            // defaults to int.MaxValue, so an unbounded upload would be held whole in memory on the
-            // way to a request that may well succeed first time. Retry is an optimisation; a large
-            // body is a reason to skip it, not a reason to fail the call.
+            // Bounded, and a body over the bound is sent once rather than refused. Without a bound
+            // an upload of any size would be held whole in memory on the way to a request that may
+            // well succeed first time. Retry is an optimisation; a large body is a reason to skip
+            // it, not a reason to fail the call.
             if (request.Content != null)
             {
-                var declaredLength = request.Content.Headers.ContentLength;
+                var limit = MaxRetryBufferBytes;
 
-                if (declaredLength > MaxRetryBufferBytes)
+                if (request.Content.Headers.ContentLength > limit)
                 {
                     // Known to be too big, and nothing has touched the body yet, so it can still be
                     // sent exactly once. Retry is an optimisation; a large upload is a reason to skip
@@ -211,32 +256,87 @@ namespace Carom.Http
                     return await SendSingleAsync(request, cushion, cancellationToken).ConfigureAwait(false);
                 }
 
-                // Unknown length, or known and within the bound. LoadIntoBufferAsync partially
-                // consumes the stream before it throws on overflow, so there is no falling back to an
-                // unbuffered send from here: the body is already damaged. Saying so is better than
-                // sending a truncated one.
-                try
+                // A body that is already in memory can be sent again as it is. Anything else is
+                // loaded into the content's own buffer, so the request keeps the caller's content.
+                if (!IsInMemory(request.Content))
                 {
-                    await request.Content.LoadIntoBufferAsync(MaxRetryBufferBytes).ConfigureAwait(false);
-                }
-                catch (HttpRequestException ex)
-                {
-                    throw new HttpRequestException(
-                        $"The request body exceeded MaxRetryBufferBytes ({MaxRetryBufferBytes}) and its "
-                        + "length was not declared, so it could not be buffered for retry and cannot now "
-                        + "be sent unbuffered. Raise MaxRetryBufferBytes, set Content-Length, or use a "
-                        + "handler without retry for this request.",
-                        ex);
+                    return await SendBufferedAsync(request, limit, cushion, cancellationToken)
+                        .ConfigureAwait(false);
                 }
             }
 
-            // Pass the whole Bounce so every field, present and future, reaches core. The
-            // attempt token carries the Bounce timeout, so a timeout cancels the send itself.
-            // The hint replaces any WithDelayHint on the configured Bounce.
-            var effective = (_config.ShouldBounce == null ? _config.When(IsTransientException) : _config)
-                .WithDelayHint(RetryAfterOf);
-            return await RunAsync(request, effective, ReturnLastResponse, cushion, cancellationToken)
+            return await RunAsync(request, Retrying(), ReturnLastResponse, cushion, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // Pass the whole Bounce so every field, present and future, reaches core. The
+        // attempt token carries the Bounce timeout, so a timeout cancels the send itself.
+        // The hint replaces any WithDelayHint on the configured Bounce.
+        private Bounce Retrying() =>
+            (_config.ShouldBounce == null ? _config.When(IsTransientException) : _config)
+                .WithDelayHint(RetryAfterOf);
+
+        // Buffers the body, then sends with what the read left of the Bounce timeout. Kept out of
+        // SendAsync so a request with nothing to buffer carries none of this across its awaits.
+        private async Task<HttpResponseMessage> SendBufferedAsync(
+            HttpRequestMessage request, long limit, Cushion? cushion, CancellationToken cancellationToken)
+        {
+            // Core checks the token before it runs anything. So does this, before it touches the body.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Unknown length, or known and within the bound. LoadIntoBufferAsync partially
+            // consumes the stream before it throws on overflow, so there is no falling back
+            // to an unbuffered send from here: the body is already damaged. Saying so is
+            // better than sending a truncated one.
+            var started = Now();
+            try
+            {
+                await BufferAsync(request.Content!, limit, cancellationToken, out var loading).ConfigureAwait(false);
+
+                // This send may have waited on a read that another send then gave up on. The read
+                // can still end well, for a stream that ignores Dispose, but the content is gone.
+                if (loading != null && Volatile.Read(ref loading.GivenUp))
+                {
+                    throw Disposed(request.Content!);
+                }
+            }
+            catch (HttpRequestException ex) when (IsOverTheBound(ex))
+            {
+                throw new HttpRequestException(
+                    $"The request body exceeded MaxRetryBufferBytes ({limit}) and its "
+                    + "length was not declared, so it could not be buffered for retry and cannot now "
+                    + "be sent unbuffered. Raise MaxRetryBufferBytes, set Content-Length, or use a "
+                    + "handler without retry for this request.",
+                    ex);
+            }
+
+            // The Bounce timeout covers the whole call, so the time the body took comes out of it.
+            // With under a millisecond left the timer would be set to zero and the request sent
+            // with no time to be answered, so that counts as none left.
+            var effective = Retrying();
+            TimeSpan? left = null;
+            if (_config.Timeout is TimeSpan timeout)
+            {
+                var rest = timeout - TimeSpan.FromSeconds((Now() - started) / (double)Stopwatch.Frequency);
+                if (rest < TimeSpan.FromMilliseconds(1))
+                {
+                    throw new TimeoutRejectedException(timeout);
+                }
+
+                left = rest;
+                effective = effective.WithTimeout(rest);
+            }
+
+            try
+            {
+                return await RunAsync(request, effective, ReturnLastResponse, cushion, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (TimeoutRejectedException ex) when (left == ex.Timeout)
+            {
+                // Report the timeout that was configured, not what the body left of it.
+                throw new TimeoutRejectedException(_config.Timeout!.Value);
+            }
         }
 
         // One attempt, no retries, but the Bounce timeout still applies.
@@ -252,7 +352,198 @@ namespace Carom.Http
                 return RunAsync(request, once, returnResponse: true, cushion, cancellationToken);
             }
 
-            return Carom.ShotAsync(token => base.SendAsync(request, token), once, cancellationToken);
+            // No retry and no breaker, so the response is the result whatever its status. Only a
+            // token or a timeout makes core give up on an attempt, and only then can a response
+            // arrive after the call has ended.
+            return cancellationToken.CanBeCanceled || _config.Timeout != null
+                ? SendWatchedAsync(request, once, cancellationToken)
+                : SendUnwatchedAsync(request, once);
+        }
+
+        private Task<HttpResponseMessage> SendUnwatchedAsync(HttpRequestMessage request, Bounce once) =>
+            Carom.ShotAsync(token => base.SendAsync(request, token), once);
+
+        // Keeps hold of the attempt, so a response that arrives after the call gave up is disposed.
+        private Task<HttpResponseMessage> SendWatchedAsync(
+            HttpRequestMessage request, Bounce once, CancellationToken cancellationToken)
+        {
+            Task<HttpResponseMessage>? sent = null;
+            var call = Carom.ShotAsync(token => sent = base.SendAsync(request, token), once, cancellationToken);
+
+            if (sent != null && call.Status != TaskStatus.RanToCompletion)
+            {
+                // The timeout or the caller can give up on the attempt while it is still running.
+                // Nobody is left to take its response then, so it is disposed when it arrives. A
+                // call that ends well has handed its response to the caller, and this never runs.
+                _ = call.ContinueWith(
+                    static (_, attempt) => DisposeWhenItArrives((Task<HttpResponseMessage>)attempt!),
+                    sent,
+                    CancellationToken.None,
+                    TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+
+            return call;
+        }
+
+        private static void DisposeWhenItArrives(Task<HttpResponseMessage> attempt)
+        {
+            _ = attempt.ContinueWith(
+                static late => late.Result?.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private long Now() => Timestamp is Func<long> seam ? seam() : Stopwatch.GetTimestamp();
+
+        // Contents whose load has not finished. Keyed weakly, so an entry goes with its content.
+        private static readonly ConditionalWeakTable<HttpContent, Loading> Loads =
+            new ConditionalWeakTable<HttpContent, Loading>();
+
+        private sealed class Loading
+        {
+            public Task? Read;
+            public bool GivenUp;
+        }
+
+        // Loads the body into the content's own buffer, so every attempt can send it and the
+        // request keeps the caller's content. LoadIntoBufferAsync takes no token on these targets,
+        // so a read that does not finish at once is raced against the caller's token and the Bounce
+        // timeout.
+        private Task BufferAsync(
+            HttpContent content, long limit, CancellationToken cancellationToken, out Loading? loading)
+        {
+            Task load;
+            if (Loads.TryGetValue(content, out loading)
+                && Volatile.Read(ref loading.Read) is Task running
+                && !running.IsCompleted)
+            {
+                // An earlier send is still loading this content. A second load would read the same
+                // stream at the same time and each would get part of the body, so this send waits
+                // for the first one. Once that read was given up the content is disposed, and
+                // nothing sends it again.
+                if (Volatile.Read(ref loading.GivenUp))
+                {
+                    throw Disposed(content);
+                }
+
+                load = running;
+            }
+            else
+            {
+                loading = null;
+                load = content.LoadIntoBufferAsync(limit);
+                if (load.IsCompleted)
+                {
+                    return load;
+                }
+
+                // A content that could load again was not disposed, so this is a new read of it.
+                loading = Loads.GetOrCreateValue(content);
+                Volatile.Write(ref loading.GivenUp, false);
+                Volatile.Write(ref loading.Read, load);
+            }
+
+            if (!cancellationToken.CanBeCanceled && _config.Timeout == null)
+            {
+                // Nothing could cut the wait short.
+                return load;
+            }
+
+            return RaceAsync(content, load, loading, cancellationToken);
+        }
+
+        private static ObjectDisposedException Disposed(HttpContent content) =>
+            new ObjectDisposedException(
+                content.GetType().FullName,
+                "The request content was disposed when the read of its body was given up.");
+
+        private async Task RaceAsync(
+            HttpContent content, Task load, Loading loading, CancellationToken cancellationToken)
+        {
+            // Core looks at the failure of a read it gives up on. It never sees a read it did not
+            // start to wait for, when the token is cancelled first, so that is looked at here.
+            _ = load.ContinueWith(
+                static abandoned => _ = abandoned.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            var once = Bounce.Times(0);
+            if (_config.Timeout is TimeSpan timeout) once = once.WithTimeout(timeout);
+
+            try
+            {
+                await Carom.ShotAsync(() => load, once, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!load.IsCompleted)
+            {
+                // The wait is over and the read is not. Left alone it would go on reading the
+                // caller's stream, and a second send of the same body would share the stream with
+                // it and could put half a body on the wire. Disposing the content ends the read for
+                // a stream that stops when it is disposed, and makes every later use of the content
+                // throw. A load that had finished is not touched.
+                Volatile.Write(ref loading.GivenUp, true);
+
+                try
+                {
+                    content.Dispose();
+                }
+                catch (Exception)
+                {
+                    // The call ends with its cancellation whatever Dispose does.
+                }
+
+                throw;
+            }
+        }
+
+        // LoadIntoBufferAsync reports a body over the bound with an HttpRequestException of its
+        // own, which has no inner exception. A read error from the stream arrives wrapped, with
+        // the cause inside, and is not a size problem. netstandard2.0 has no HttpRequestError, so
+        // there a content that throws a bare HttpRequestException itself still reads as too big.
+        private static bool IsOverTheBound(HttpRequestException ex)
+        {
+#if NET8_0_OR_GREATER
+            return ex.InnerException == null && ex.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded;
+#else
+            return ex.InnerException == null && ex.GetType() == typeof(HttpRequestException);
+#endif
+        }
+
+        // A body held in memory with a known length, which writes the same bytes every time it is
+        // asked, so it can be sent again without a copy. Only the framework's own types count. A
+        // subclass can write once or stream, so it is buffered like any other body. JsonContent is
+        // left out too: it has no length until it is buffered.
+        internal static bool IsInMemory(HttpContent content)
+        {
+            var type = content.GetType();
+            if (type == typeof(ByteArrayContent)
+                || type == typeof(StringContent)
+                || type == typeof(FormUrlEncodedContent)
+#if NET8_0_OR_GREATER
+                || type == typeof(ReadOnlyMemoryContent)
+#endif
+                )
+            {
+                return true;
+            }
+
+            if (type == typeof(MultipartContent) || type == typeof(MultipartFormDataContent))
+            {
+                foreach (var part in (MultipartContent)content)
+                {
+                    if (!IsInMemory(part))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return false;
         }
 
         // Runs the tries. A transient status becomes a TransientHttpException so the retry loop and
@@ -279,22 +570,19 @@ namespace Carom.Http
                     previous?.Dispose();
 
                     var response = await base.SendAsync(request, token).ConfigureAwait(false);
-                    if (!IsTransientError(response.StatusCode))
-                    {
-                        return response;
-                    }
+                    var transient = IsTransientError(response.StatusCode);
 
-                    var failure = new TransientHttpException(
-                        $"Transient HTTP error: {response.StatusCode}", response.StatusCode)
-                    {
-                        RetryAfter = ReadRetryAfter(response)
-                    };
-
+                    // The gate is for a response that may outlive its attempt. A transient one
+                    // does when it can be handed back. Any other one does when the attempt can be
+                    // abandoned, and only an attempt whose token can be cancelled can be.
+                    var guarded = transient ? returnResponse : token.CanBeCanceled;
                     var kept = false;
-                    if (returnResponse)
+                    if (guarded)
                     {
                         // An attempt the timeout abandoned can finish after RunAsync has cleaned
-                        // up. Then nobody is left to take the response, so it is disposed here.
+                        // up. Then nobody is left to take the response, so it is disposed here,
+                        // whatever its status. One that lands just before the cleanup is held, and
+                        // the cleanup disposes it unless it was handed back.
                         lock (gate)
                         {
                             if (!closed)
@@ -304,6 +592,22 @@ namespace Carom.Http
                             }
                         }
                     }
+
+                    if (!transient)
+                    {
+                        if (guarded && !kept)
+                        {
+                            response.Dispose();
+                        }
+
+                        return response;
+                    }
+
+                    var failure = new TransientHttpException(
+                        $"Transient HTTP error: {response.StatusCode}", response.StatusCode)
+                    {
+                        RetryAfter = ReadRetryAfter(response)
+                    };
 
                     if (kept)
                     {
@@ -317,13 +621,14 @@ namespace Carom.Http
                     throw failure;
                 };
 
-                if (cushion is Cushion breaker)
-                {
-                    return await breaker.ExecuteAsync(
-                        () => Carom.ShotAsync(attempt, bounce, cancellationToken)).ConfigureAwait(false);
-                }
+                var result = cushion is Cushion breaker
+                    ? await breaker.ExecuteAsync(
+                        () => Carom.ShotAsync(attempt, bounce, cancellationToken)).ConfigureAwait(false)
+                    : await Carom.ShotAsync(attempt, bounce, cancellationToken).ConfigureAwait(false);
 
-                return await Carom.ShotAsync(attempt, bounce, cancellationToken).ConfigureAwait(false);
+                // The caller has it now, so the cleanup below leaves it alone.
+                handedBack = true;
+                return result;
             }
             catch (TransientHttpException ex) when (held != null && ReferenceEquals(ex.Response, held))
             {
