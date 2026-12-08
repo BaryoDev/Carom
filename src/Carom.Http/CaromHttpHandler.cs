@@ -106,10 +106,11 @@ namespace Carom.Http
         /// cancelled or the Bounce timeout runs out. If the load is still running then, the handler
         /// disposes the content. That ends the read for a stream that stops when it is disposed, and
         /// any later use of the content throws <see cref="ObjectDisposedException"/> instead of
-        /// sending part of a body. A load that finished in time leaves the content as it is. A token
-        /// that is already cancelled starts no read. A content that is still loading is not loaded
-        /// a second time: a second send of it waits for the same read, and fails if that read is
-        /// given up.
+        /// sending part of a body. The handler does not send that content again, also when its
+        /// Dispose threw and the read ended well later. A load that finished in time leaves the
+        /// content as it is. A token that is already cancelled starts no read. A content that is
+        /// still loading is not loaded a second time: a second send of it waits for the same read,
+        /// and fails if that read is given up.
         ///
         /// A stream that ignores Dispose keeps its read. That read runs until the stream ends or
         /// fails. It holds up to this many bytes plus one copy buffer of about 128 KiB, a declared
@@ -415,33 +416,31 @@ namespace Carom.Http
             HttpContent content, long limit, CancellationToken cancellationToken, out Loading? loading)
         {
             Task load;
-            if (Loads.TryGetValue(content, out loading)
-                && Volatile.Read(ref loading.Read) is Task running
-                && !running.IsCompleted)
+            if (Loads.TryGetValue(content, out loading) && Volatile.Read(ref loading.GivenUp))
+            {
+                // Given up is for good, whether that read is still running or has ended since.
+                // Disposing the content is what stops a later use of it, but a stream whose
+                // Dispose throws stops that half way and leaves the content usable.
+                throw Disposed(content);
+            }
+
+            if (loading != null && Volatile.Read(ref loading.Read) is Task running && !running.IsCompleted)
             {
                 // An earlier send is still loading this content. A second load would read the same
                 // stream at the same time and each would get part of the body, so this send waits
-                // for the first one. Once that read was given up the content is disposed, and
-                // nothing sends it again.
-                if (Volatile.Read(ref loading.GivenUp))
-                {
-                    throw Disposed(content);
-                }
-
+                // for the first one.
                 load = running;
             }
             else
             {
-                loading = null;
                 load = content.LoadIntoBufferAsync(limit);
                 if (load.IsCompleted)
                 {
+                    loading = null;
                     return load;
                 }
 
-                // A content that could load again was not disposed, so this is a new read of it.
-                loading = Loads.GetOrCreateValue(content);
-                Volatile.Write(ref loading.GivenUp, false);
+                loading ??= Loads.GetOrCreateValue(content);
                 Volatile.Write(ref loading.Read, load);
             }
 

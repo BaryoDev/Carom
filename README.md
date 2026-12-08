@@ -178,8 +178,9 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   and the time it took comes out of the Bounce timeout. If the load is still running when the wait
   ends, the handler disposes the request content. That ends the read for a stream that stops when
   it is disposed, and any later use of the content throws `ObjectDisposedException` instead of
-  sending part of a body. A load that finished in time leaves the content as it is, and a token
-  that is already cancelled starts no read.
+  sending part of a body. The handler does not send that content again, also when its `Dispose`
+  threw and the read ended well later. A load that finished in time leaves the content as it is,
+  and a token that is already cancelled starts no read.
 - A content that is still loading is not loaded a second time. A second send of it waits for the
   same read, and fails if that read is given up.
 - A stream that ignores `Dispose` keeps its read after the call has ended. That read runs until the

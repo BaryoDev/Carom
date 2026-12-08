@@ -43,8 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When that wait ends while the body is still being read, the handler disposes the request
   content. `HttpContent.LoadIntoBufferAsync` has no token to pass to the stream on netstandard2.0
   or net8.0, so disposing is what ends the read, for a stream that stops when it is disposed. Any
-  later use of the content throws `ObjectDisposedException`. A body that loaded in time is left as
-  it is. A stream that ignores `Dispose` keeps its read until the stream ends or fails. That read
+  later use of the content throws `ObjectDisposedException`. The handler does not send that
+  content again, also when its `Dispose` threw and the read ended well later. A body that loaded
+  in time is left as it is. A stream that ignores `Dispose` keeps its read until the stream ends
+  or fails. That read
   holds up to `MaxRetryBufferBytes` plus one copy buffer of about 128 KiB, a declared
   `Content-Length` within the bound is allocated whole before the first byte arrives, and nothing
   caps how many such reads can be left. Do not read such a stream again while that read runs,

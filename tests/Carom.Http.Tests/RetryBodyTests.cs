@@ -192,6 +192,12 @@ public class RetryBodyTests
         public bool Disposed { get; private set; }
         public void Release() => _gate.TrySetResult(true);
 
+        /// <summary>Thrown by Dispose, as a stream that fails to close would.</summary>
+        public Exception? DisposeError { get; init; }
+
+        /// <summary>Completes when a read has reported the end of the body.</summary>
+        public TaskCompletionSource<bool> Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public override bool CanSeek => true;
         public override bool CanRead => true;
         public override bool CanWrite => false;
@@ -208,6 +214,7 @@ public class RetryBodyTests
         protected override void Dispose(bool disposing)
         {
             Disposed = true;
+            if (disposing && DisposeError != null) throw DisposeError;
             base.Dispose(disposing);
         }
 
@@ -215,7 +222,9 @@ public class RetryBodyTests
         {
             Interlocked.Increment(ref _reads);
             await _gate.Task.ConfigureAwait(false);
-            return _inner.Read(into.Span);
+            var read = _inner.Read(into.Span);
+            if (read == 0) Ended.TrySetResult(true);
+            return read;
         }
     }
 
@@ -922,6 +931,42 @@ public class RetryBodyTests
         Assert.Equal(HttpStatusCode.OK, (await second).StatusCode);
         Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
         Assert.False(body.Disposed);
+    }
+
+    /// <summary>
+    /// A content whose read was given up is never sent again, also when disposing it failed and
+    /// the read then ended well.
+    /// </summary>
+    /// <remarks>
+    /// StreamContent disposes its stream before it marks itself disposed, so a stream whose
+    /// Dispose throws leaves the content usable. Measured before, once the read had finished: the
+    /// second send went out with the whole body and was answered 200.
+    /// </remarks>
+    [Fact]
+    public async Task A_content_whose_read_was_given_up_stays_unusable_when_its_stream_fails_to_dispose()
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        var body = new GatedStream("payload") { DisposeError = new IOException("dispose failed") };
+        var content = new StreamContent(body);
+        HttpRequestMessage Request() => new(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        var call = invoker.SendAsync(Request(), cts.Token);
+        Assert.Equal(1, body.Reads);
+        cts.Cancel();
+        await Within(call);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.True(body.Disposed);
+
+        // The read that was left behind now ends well. The load finishes on the pool just after
+        // the last read, so it is given a moment.
+        body.Release();
+        await Within(body.Ended.Task);
+        await Task.Delay(100);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => invoker.SendAsync(Request(), CancellationToken.None));
+        Assert.Equal(0, inner.Calls);
     }
 
     /// <summary>
