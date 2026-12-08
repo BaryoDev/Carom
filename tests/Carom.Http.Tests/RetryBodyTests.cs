@@ -940,7 +940,10 @@ public class RetryBodyTests
         var body = new StalledStream();
         var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new StreamContent(body) };
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoker.SendAsync(request, cts.Token));
+        // A handler that started the read and waited for it would never come back from this body.
+        var call = invoker.SendAsync(request, cts.Token);
+        await Within(call);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
 
         Assert.False(body.ReadStarted.Task.IsCompleted);
         Assert.False(body.Disposed);
@@ -958,7 +961,9 @@ public class RetryBodyTests
         var body = new DoomedStream(cts.Cancel);
         var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new StreamContent(body) };
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoker.SendAsync(request, cts.Token));
+        var call = invoker.SendAsync(request, cts.Token);
+        await Within(call);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
         Assert.Equal(0, inner.Calls);
         return body;
     }

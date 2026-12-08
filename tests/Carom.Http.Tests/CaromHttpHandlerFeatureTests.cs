@@ -202,6 +202,10 @@ public class CaromHttpHandlerFeatureTests
         var call = invoker.SendAsync(sentOnce ? PostStream() : Get(), cts.Token);
         Assert.Same(sent.Task, await Task.WhenAny(sent.Task, Task.Delay(TimeSpan.FromSeconds(30))));
         cts.Cancel();
+
+        // The inner send ignores its token and is only answered below, so a handler that went on
+        // waiting for it would never end this call.
+        Assert.Same(call, await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(30))));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
 
         var response = new TrackedResponse(status, "late");
