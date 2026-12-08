@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caps how many such reads can be left. Do not read such a stream again while that read runs,
   through a new content either: the two reads split the body between them, and the handler cannot
   see that.
+- Known limit, not fixed: one case can still send a short body. It needs all three of these: the
+  stream ignores `Dispose`, the caller rewinds it into a new `StreamContent` while the old read is
+  still waiting, and the upload is chunked (no `Content-Length`). The request then goes out with
+  part of the body and the server can answer 200. A stream that stops when it is disposed, such as
+  `FileStream` or `NetworkStream`, is not affected.
 - A content whose body is still being loaded is not loaded a second time. A second send of it
   through the handler waits for the read that is under way, and fails if that read is given up.
 - A body read error was reported as "exceeded MaxRetryBufferBytes". Only a body over the bound

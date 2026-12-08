@@ -188,6 +188,11 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   nothing caps how many such reads can be left. Do not read such a stream again while that read
   runs, through a new content either: the two reads split the body between them, and the handler
   cannot see that.
+- Known limit: one case can still send a short body. It needs all three of these: the stream
+  ignores `Dispose`, the caller rewinds it into a new `StreamContent` while the old read is still
+  waiting, and the upload is chunked (no `Content-Length`). The request then goes out with part of
+  the body and the server can answer 200. A stream that stops when it is disposed, such as
+  `FileStream` or `NetworkStream`, is not affected: the resend throws `ObjectDisposedException`.
 - `Carom.Http` now depends on `Carom.Extensions` for `Cushion`.
 
 ### Fallback
