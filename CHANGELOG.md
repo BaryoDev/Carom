@@ -33,9 +33,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TransientHttpException` passes its status to `HttpRequestException.StatusCode` on net8.0.
 - A request with a relative `RequestUri` passes through the handler, with no breaker.
 
+### Fixed - Carom.Http
+
+- `CaromHttpHandler` waited for a request body to load into its retry buffer with no token and
+  before the `Bounce` timeout started, so a slow or never-ending body held the call past the
+  caller's token, `HttpClient.Timeout` and `Bounce.WithTimeout`. The wait now ends when the token
+  is cancelled or the Bounce timeout runs out, and the time the body took comes out of that
+  timeout. A token that is already cancelled starts no read.
+- When that wait ends while the body is still being read, the handler disposes the request
+  content. `HttpContent.LoadIntoBufferAsync` has no token to pass to the stream on netstandard2.0
+  or net8.0, so disposing is what ends the read, for a stream that stops when it is disposed. Any
+  later use of the content throws `ObjectDisposedException`. A body that loaded in time is left as
+  it is. A stream that ignores `Dispose` keeps its read until the stream ends or fails. That read
+  holds up to `MaxRetryBufferBytes` plus one copy buffer of about 128 KiB, a declared
+  `Content-Length` within the bound is allocated whole before the first byte arrives, and nothing
+  caps how many such reads can be left. Do not read such a stream again while that read runs,
+  through a new content either: the two reads split the body between them, and the handler cannot
+  see that.
+- A content whose body is still being loaded is not loaded a second time. A second send of it
+  through the handler waits for the read that is under way, and fails if that read is given up.
+- A body read error was reported as "exceeded MaxRetryBufferBytes". Only a body over the bound
+  gets that message now. Any other failure reaches the caller as it was thrown. On netstandard2.0
+  a content that throws a bare `HttpRequestException` of its own is still reported as too big,
+  because that build cannot tell the two apart.
+- A response that arrived after the caller's token or the `Bounce` timeout had given up on its
+  attempt was not disposed when its status was not a transient one, or when the request was sent
+  once with no breaker. Every such response is disposed now.
+
 ### Changed - Carom.Http
 
 - `Carom.Http` now references `Carom.Extensions`, which it needs for `Cushion`.
+- `CaromHttpHandler.MaxRetryBufferBytes` throws `ArgumentOutOfRangeException` for a value below 0
+  or above `int.MaxValue`. Those values were accepted before and failed later: a value above
+  `int.MaxValue` failed every request that had a body, and a negative one failed every body of
+  unknown length. Zero is still valid and buffers no body.
+- A request body that is exactly a `ByteArrayContent`, a `StringContent` or a
+  `FormUrlEncodedContent` (on net8.0 also a `ReadOnlyMemoryContent`), or a `MultipartContent` or
+  `MultipartFormDataContent` made only of those, is no longer copied into a retry buffer. Each
+  attempt writes it from the caller's own content, so a retried request writes it once per attempt
+  where it wrote it once in all before. A subclass of those types is buffered as before.
 
 ## [2.1.0] - 2026-11-14
 

@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Carom.Extensions;
@@ -93,14 +94,29 @@ namespace Carom.Http
         /// Over the bound the request is sent once rather than refused. Retry is an optimisation and
         /// a large body is a reason to skip it, not a reason to fail the call.
         ///
-        /// A body that is already in memory (a <see cref="ByteArrayContent"/>, which includes
-        /// <see cref="StringContent"/>, or a <see cref="MultipartContent"/> made only of those) is
-        /// sent again as it is and is not copied. Any other body is loaded into its own buffer with
+        /// A body that is exactly a <see cref="ByteArrayContent"/>, a <see cref="StringContent"/> or a
+        /// <see cref="FormUrlEncodedContent"/> (on net8.0 also a <c>ReadOnlyMemoryContent</c>), or a
+        /// <see cref="MultipartContent"/> or <see cref="MultipartFormDataContent"/> made only of
+        /// those, is sent again as it is and is not copied. Any other body, a subclass of those
+        /// types included, is loaded into its own buffer with
         /// <see cref="HttpContent.LoadIntoBufferAsync(long)"/>, so the request keeps the caller's
-        /// content. That call takes no token, so the handler stops waiting for it when the caller's
-        /// token is cancelled or the Bounce timeout runs out, and leaves the read behind: it runs on
-        /// until the stream ends, fails or is disposed, and holds at most this many bytes. Dispose
-        /// the stream, or do not reuse it, after a call that was cancelled or timed out.
+        /// content.
+        ///
+        /// That call takes no token, so the handler stops waiting for it when the caller's token is
+        /// cancelled or the Bounce timeout runs out. If the load is still running then, the handler
+        /// disposes the content. That ends the read for a stream that stops when it is disposed, and
+        /// any later use of the content throws <see cref="ObjectDisposedException"/> instead of
+        /// sending part of a body. A load that finished in time leaves the content as it is. A token
+        /// that is already cancelled starts no read. A content that is still loading is not loaded
+        /// a second time: a second send of it waits for the same read, and fails if that read is
+        /// given up.
+        ///
+        /// A stream that ignores Dispose keeps its read. That read runs until the stream ends or
+        /// fails. It holds up to this many bytes plus one copy buffer of about 128 KiB, a declared
+        /// Content-Length within the bound is allocated whole before the first byte arrives, and
+        /// nothing caps how many such reads can be left. Do not read such a stream again while
+        /// that read runs, through a new content either: the two reads split the body between
+        /// them, and the handler cannot see that.
         /// </remarks>
         public long MaxRetryBufferBytes
         {
@@ -265,6 +281,9 @@ namespace Carom.Http
         private async Task<HttpResponseMessage> SendBufferedAsync(
             HttpRequestMessage request, long limit, Cushion? cushion, CancellationToken cancellationToken)
         {
+            // Core checks the token before it runs anything. So does this, before it touches the body.
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Unknown length, or known and within the bound. LoadIntoBufferAsync partially
             // consumes the stream before it throws on overflow, so there is no falling back
             // to an unbuffered send from here: the body is already damaged. Saying so is
@@ -272,7 +291,14 @@ namespace Carom.Http
             var started = Now();
             try
             {
-                await BufferAsync(request.Content!, limit, cancellationToken).ConfigureAwait(false);
+                await BufferAsync(request.Content!, limit, cancellationToken, out var loading).ConfigureAwait(false);
+
+                // This send may have waited on a read that another send then gave up on. The read
+                // can still end well, for a stream that ignores Dispose, but the content is gone.
+                if (loading != null && Volatile.Read(ref loading.GivenUp))
+                {
+                    throw Disposed(request.Content!);
+                }
             }
             catch (HttpRequestException ex) when (IsOverTheBound(ex))
             {
@@ -371,27 +397,73 @@ namespace Carom.Http
 
         private long Now() => Timestamp is Func<long> seam ? seam() : Stopwatch.GetTimestamp();
 
+        // Contents whose load has not finished. Keyed weakly, so an entry goes with its content.
+        private static readonly ConditionalWeakTable<HttpContent, Loading> Loads =
+            new ConditionalWeakTable<HttpContent, Loading>();
+
+        private sealed class Loading
+        {
+            public Task? Read;
+            public bool GivenUp;
+        }
+
         // Loads the body into the content's own buffer, so every attempt can send it and the
         // request keeps the caller's content. LoadIntoBufferAsync takes no token on these targets,
         // so a read that does not finish at once is raced against the caller's token and the Bounce
-        // timeout. A read that loses is left behind, not cancelled: it runs on until the stream
-        // ends, fails or is disposed, and holds at most the bound.
-        private Task BufferAsync(HttpContent content, long limit, CancellationToken cancellationToken)
+        // timeout.
+        private Task BufferAsync(
+            HttpContent content, long limit, CancellationToken cancellationToken, out Loading? loading)
         {
-            var load = content.LoadIntoBufferAsync(limit);
-            if (load.IsCompleted || (!cancellationToken.CanBeCanceled && _config.Timeout == null))
+            Task load;
+            if (Loads.TryGetValue(content, out loading)
+                && Volatile.Read(ref loading.Read) is Task running
+                && !running.IsCompleted)
             {
-                // Done already, or nothing could cut the wait short.
+                // An earlier send is still loading this content. A second load would read the same
+                // stream at the same time and each would get part of the body, so this send waits
+                // for the first one. Once that read was given up the content is disposed, and
+                // nothing sends it again.
+                if (Volatile.Read(ref loading.GivenUp))
+                {
+                    throw Disposed(content);
+                }
+
+                load = running;
+            }
+            else
+            {
+                loading = null;
+                load = content.LoadIntoBufferAsync(limit);
+                if (load.IsCompleted)
+                {
+                    return load;
+                }
+
+                // A content that could load again was not disposed, so this is a new read of it.
+                loading = Loads.GetOrCreateValue(content);
+                Volatile.Write(ref loading.GivenUp, false);
+                Volatile.Write(ref loading.Read, load);
+            }
+
+            if (!cancellationToken.CanBeCanceled && _config.Timeout == null)
+            {
+                // Nothing could cut the wait short.
                 return load;
             }
 
-            return RaceAsync(load, cancellationToken);
+            return RaceAsync(content, load, loading, cancellationToken);
         }
 
-        private Task RaceAsync(Task load, CancellationToken cancellationToken)
+        private static ObjectDisposedException Disposed(HttpContent content) =>
+            new ObjectDisposedException(
+                content.GetType().FullName,
+                "The request content was disposed when the read of its body was given up.");
+
+        private async Task RaceAsync(
+            HttpContent content, Task load, Loading loading, CancellationToken cancellationToken)
         {
             // Core looks at the failure of a read it gives up on. It never sees a read it did not
-            // start to wait for, when the token is already cancelled, so that is looked at here.
+            // start to wait for, when the token is cancelled first, so that is looked at here.
             _ = load.ContinueWith(
                 static abandoned => _ = abandoned.Exception,
                 CancellationToken.None,
@@ -400,7 +472,31 @@ namespace Carom.Http
 
             var once = Bounce.Times(0);
             if (_config.Timeout is TimeSpan timeout) once = once.WithTimeout(timeout);
-            return Carom.ShotAsync(() => load, once, cancellationToken);
+
+            try
+            {
+                await Carom.ShotAsync(() => load, once, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!load.IsCompleted)
+            {
+                // The wait is over and the read is not. Left alone it would go on reading the
+                // caller's stream, and a second send of the same body would share the stream with
+                // it and could put half a body on the wire. Disposing the content ends the read for
+                // a stream that stops when it is disposed, and makes every later use of the content
+                // throw. A load that had finished is not touched.
+                Volatile.Write(ref loading.GivenUp, true);
+
+                try
+                {
+                    content.Dispose();
+                }
+                catch (Exception)
+                {
+                    // The call ends with its cancellation whatever Dispose does.
+                }
+
+                throw;
+            }
         }
 
         // LoadIntoBufferAsync reports a body over the bound with an HttpRequestException of its
@@ -416,19 +512,27 @@ namespace Carom.Http
 #endif
         }
 
-        // A body held in memory with a known length. It writes the same bytes every time it is
-        // asked, so it can be sent again without a copy. JsonContent is left out: it has no length
-        // until it is buffered, so it goes through the buffer and its bound like a stream.
-        private static bool IsInMemory(HttpContent content)
+        // A body held in memory with a known length, which writes the same bytes every time it is
+        // asked, so it can be sent again without a copy. Only the framework's own types count. A
+        // subclass can write once or stream, so it is buffered like any other body. JsonContent is
+        // left out too: it has no length until it is buffered.
+        internal static bool IsInMemory(HttpContent content)
         {
-            if (content is ByteArrayContent)
+            var type = content.GetType();
+            if (type == typeof(ByteArrayContent)
+                || type == typeof(StringContent)
+                || type == typeof(FormUrlEncodedContent)
+#if NET8_0_OR_GREATER
+                || type == typeof(ReadOnlyMemoryContent)
+#endif
+                )
             {
                 return true;
             }
 
-            if (content is MultipartContent multipart)
+            if (type == typeof(MultipartContent) || type == typeof(MultipartFormDataContent))
             {
-                foreach (var part in multipart)
+                foreach (var part in (MultipartContent)content)
                 {
                     if (!IsInMemory(part))
                     {

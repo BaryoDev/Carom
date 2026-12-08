@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Xunit;
 using Carom.Http;
@@ -39,14 +41,19 @@ public class RetryBodyTests
         public List<string?> Bodies { get; } = new();
         public List<string?> ContentTypes { get; } = new();
 
+        /// <summary>Runs after an attempt's body has been read, with the attempt's number.</summary>
+        public Action<int>? AfterRead { get; init; }
+
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            _calls++;
+            // Two sends of one content can reach this at the same time, so the count and the
+            // lists are kept safe for that.
+            var call = Interlocked.Increment(ref _calls);
 
             if (request.Content is null)
             {
-                Bodies.Add(null);
+                lock (Bodies) Bodies.Add(null);
             }
             else
             {
@@ -57,12 +64,17 @@ public class RetryBodyTests
                 // harness rather than the handler.
                 using var sink = new MemoryStream();
                 await request.Content.CopyToAsync(sink, cancellationToken).ConfigureAwait(false);
-                Bodies.Add(Encoding.UTF8.GetString(sink.ToArray()));
-                ContentTypes.Add(request.Content.Headers.ContentType?.ToString());
+                lock (Bodies)
+                {
+                    Bodies.Add(Encoding.UTF8.GetString(sink.ToArray()));
+                    ContentTypes.Add(request.Content.Headers.ContentType?.ToString());
+                }
+
+                AfterRead?.Invoke(call);
             }
 
             return new HttpResponseMessage(
-                _calls <= _failFirst ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK);
+                call <= _failFirst ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK);
         }
     }
 
@@ -90,7 +102,7 @@ public class RetryBodyTests
         public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
     }
 
-    /// <summary>A body in memory that counts how often it is asked to write itself.</summary>
+    /// <summary>A subclass of an in-memory content that counts how often it is asked to write itself.</summary>
     private sealed class CountingContent : ByteArrayContent
     {
         public CountingContent(string body) : base(Encoding.UTF8.GetBytes(body)) { }
@@ -104,11 +116,43 @@ public class RetryBodyTests
         }
     }
 
+    /// <summary>A subclass of an in-memory content that writes its bytes the first time only.</summary>
+    private sealed class WriteOnceContent : ByteArrayContent
+    {
+        private bool _written;
+        public WriteOnceContent(string body) : base(Encoding.UTF8.GetBytes(body)) { }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            if (_written) return Task.CompletedTask;
+            _written = true;
+            return base.SerializeToStreamAsync(stream, context);
+        }
+    }
+
+    private sealed class StringSubclass : StringContent
+    {
+        public StringSubclass(string body) : base(body) { }
+    }
+
+    private sealed class MultipartSubclass : MultipartContent
+    {
+    }
+
     /// <summary>
-    /// A body that never arrives. Nothing ends the read: the handler has no token to give it.
+    /// A body that never arrives. Nothing ends the read: the handler has no token to give it, and
+    /// the stream records Dispose but does not act on it.
     /// </summary>
     private sealed class StalledStream : Stream
     {
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+
         public TaskCompletionSource<bool> ReadStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -130,6 +174,80 @@ public class RetryBodyTests
             ReadStarted.TrySetResult(true);
             await Task.Delay(Timeout.Infinite).ConfigureAwait(false);
             return 0;
+        }
+    }
+
+    /// <summary>
+    /// A seekable body whose first read waits until the test lets it go. It counts its reads.
+    /// </summary>
+    private sealed class GatedStream : Stream
+    {
+        private readonly MemoryStream _inner;
+        private readonly TaskCompletionSource<bool> _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reads;
+
+        public GatedStream(string body) => _inner = new MemoryStream(Encoding.UTF8.GetBytes(body));
+
+        public int Reads => Volatile.Read(ref _reads);
+        public bool Disposed { get; private set; }
+        public void Release() => _gate.TrySetResult(true);
+
+        public override bool CanSeek => true;
+        public override bool CanRead => true;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+        public override int Read(byte[] b, int o, int c) => throw new NotSupportedException("async only");
+        public override Task<int> ReadAsync(byte[] b, int o, int c, CancellationToken ct) => Next(b.AsMemory(o, c));
+        public override ValueTask<int> ReadAsync(Memory<byte> b, CancellationToken ct = default) => new(Next(b));
+        public override void Flush() { }
+        public override long Seek(long o, SeekOrigin s) => _inner.Seek(o, s);
+        public override void SetLength(long v) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+
+        private async Task<int> Next(Memory<byte> into)
+        {
+            Interlocked.Increment(ref _reads);
+            await _gate.Task.ConfigureAwait(false);
+            return _inner.Read(into.Span);
+        }
+    }
+
+    /// <summary>
+    /// A body whose first read runs a step and then waits until the test makes it fail.
+    /// </summary>
+    private sealed class DoomedStream : Stream
+    {
+        private readonly TaskCompletionSource<int> _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Action? _onFirstRead;
+
+        public DoomedStream(Action onFirstRead) => _onFirstRead = onFirstRead;
+
+        public void Fail(Exception error) => _read.TrySetException(error);
+
+        public override bool CanSeek => false;
+        public override bool CanRead => true;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] b, int o, int c) => throw new NotSupportedException("async only");
+        public override Task<int> ReadAsync(byte[] b, int o, int c, CancellationToken ct) => Next();
+        public override ValueTask<int> ReadAsync(Memory<byte> b, CancellationToken ct = default) => new(Next());
+        public override void Flush() { }
+        public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
+        public override void SetLength(long v) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+
+        private Task<int> Next()
+        {
+            Interlocked.Exchange(ref _onFirstRead, null)?.Invoke();
+            return _read.Task;
         }
     }
 
@@ -585,26 +703,307 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// A body that is already in memory is not copied. Every attempt writes it from the caller's
-    /// own content.
+    /// A body that is already in memory is not copied. Every attempt writes the caller's own bytes,
+    /// so a change made to them between two attempts shows in the second.
     /// </summary>
     /// <remarks>
-    /// Measured before: the content wrote itself once, into its buffer, and both attempts were
-    /// sent from that.
+    /// Measured before: the bytes were copied into a buffer before the first attempt, and both
+    /// attempts were sent from the copy.
     /// </remarks>
     [Fact]
     public async Task A_body_already_in_memory_is_sent_again_as_it_is()
     {
-        var inner = new RecordingHandler(failFirst: 1);
+        var bytes = Encoding.UTF8.GetBytes("payload");
+        var inner = new RecordingHandler(failFirst: 1)
+        {
+            AfterRead = attempt => { if (attempt == 1) bytes[0] = (byte)'P'; }
+        };
         using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
-        var content = new CountingContent("payload");
+        var content = new ByteArrayContent(bytes);
         var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
 
         await invoker.SendAsync(request, CancellationToken.None);
 
-        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+        Assert.Equal(new[] { "payload", "Payload" }, inner.Bodies);
         Assert.Same(content, request.Content);
-        Assert.Equal(2, content.Written);
+    }
+
+    public static TheoryData<string, bool> Contents => new()
+    {
+        { "ByteArrayContent", true },
+        { "StringContent", true },
+        { "FormUrlEncodedContent", true },
+        { "ReadOnlyMemoryContent", true },
+        { "MultipartContent of those", true },
+        { "MultipartFormDataContent of those", true },
+        { "multipart inside a multipart", true },
+        { "ByteArrayContent subclass", false },
+        { "StringContent subclass", false },
+        { "MultipartContent subclass", false },
+        { "StreamContent", false },
+        { "JsonContent", false },
+        { "multipart with a stream part", false },
+        { "multipart with a subclass part", false },
+        { "multipart inside a multipart, with a stream part", false },
+    };
+
+    private static HttpContent Make(string kind) => kind switch
+    {
+        "ByteArrayContent" => new ByteArrayContent(new byte[] { 1, 2, 3 }),
+        "StringContent" => new StringContent("payload"),
+        "FormUrlEncodedContent" => new FormUrlEncodedContent(new Dictionary<string, string> { ["a"] = "b" }),
+        "ReadOnlyMemoryContent" => new ReadOnlyMemoryContent(new byte[] { 1, 2, 3 }),
+        "MultipartContent of those" => new MultipartContent("mixed", "b") { new StringContent("one"), new ByteArrayContent(new byte[] { 2 }) },
+        "MultipartFormDataContent of those" => new MultipartFormDataContent("b") { { new StringContent("one"), "a" } },
+        "multipart inside a multipart" => new MultipartContent("mixed", "b") { new MultipartContent("mixed", "c") { new StringContent("one") } },
+        "ByteArrayContent subclass" => new CountingContent("payload"),
+        "StringContent subclass" => new StringSubclass("payload"),
+        "MultipartContent subclass" => new MultipartSubclass { new StringContent("one") },
+        "StreamContent" => new StreamContent(new MemoryStream(new byte[] { 1, 2, 3 })),
+        "JsonContent" => JsonContent.Create(new { a = 1 }),
+        "multipart with a stream part" => new MultipartFormDataContent("b") { { new StringContent("one"), "a" }, { ForwardOnly("payload"), "f" } },
+        "multipart with a subclass part" => new MultipartContent("mixed", "b") { new StringContent("one"), new CountingContent("payload") },
+        "multipart inside a multipart, with a stream part" => new MultipartContent("mixed", "b") { new MultipartContent("mixed", "c") { ForwardOnly("payload") } },
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    /// <summary>
+    /// Only the framework's own in-memory contents are sent again without a buffer. A subclass can
+    /// write once or stream, so it is buffered, and so is a multipart that holds anything else.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Contents))]
+    public void Only_the_frameworks_own_in_memory_contents_skip_the_buffer(string kind, bool inMemory)
+    {
+        using var content = Make(kind);
+
+        Assert.Equal(inMemory, CaromHttpHandler.IsInMemory(content));
+    }
+
+    /// <summary>
+    /// A subclass of an in-memory content is buffered, so it is asked to write itself once and
+    /// every attempt carries the body.
+    /// </summary>
+    /// <remarks>
+    /// Measured before, with a subclass that writes only the first time it is asked: bodies
+    /// <c>["payload", ""]</c>, and the server answered the empty one.
+    /// </remarks>
+    [Fact]
+    public async Task A_subclass_of_an_in_memory_content_is_buffered_like_any_other_body()
+    {
+        var inner = new RecordingHandler(failFirst: 1);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        var once = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new WriteOnceContent("payload") };
+
+        await invoker.SendAsync(once, CancellationToken.None);
+
+        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+
+        var again = new RecordingHandler(failFirst: 1);
+        using var second = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = again });
+        var counting = new CountingContent("payload");
+        await second.SendAsync(
+            new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = counting },
+            CancellationToken.None);
+
+        Assert.Equal(new[] { "payload", "payload" }, again.Bodies);
+        Assert.Equal(1, counting.Written);
+    }
+
+    /// <summary>
+    /// A multipart body with a stream part cannot be written twice, so the whole of it is buffered
+    /// and both attempts carry the same bytes.
+    /// </summary>
+    [Fact]
+    public async Task A_multipart_body_with_a_stream_part_is_sent_whole_on_every_attempt()
+    {
+        var inner = new RecordingHandler(failFirst: 1);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        var content = new MultipartFormDataContent("boundary")
+        {
+            { new StringContent("one"), "a" },
+            { ForwardOnly("payload"), "file" },
+        };
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        await invoker.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(2, inner.Calls);
+        Assert.Contains("payload", inner.Bodies[0]);
+        Assert.Equal(inner.Bodies[0], inner.Bodies[1]);
+    }
+
+    /// <summary>
+    /// When the wait for a body is given up while it is still being read, the content is disposed.
+    /// Sending it again throws. It never goes out with part of a body.
+    /// </summary>
+    /// <remarks>
+    /// The stream here ignores Dispose, so its read is still running when the content is sent
+    /// again. Measured before, with a seekable stream and a second send while the first read was
+    /// still waiting: the two reads split the stream, and a chunked request reached the server with
+    /// 131,072 of 262,144 bytes and was answered 200.
+    /// </remarks>
+    [Fact]
+    public async Task A_body_read_that_was_given_up_disposes_the_content_and_a_resend_throws()
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        var body = new StalledStream();
+        var content = new StreamContent(body);
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        var call = invoker.SendAsync(request, cts.Token);
+        await Within(body.ReadStarted.Task);
+        cts.Cancel();
+        await Within(call);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+
+        Assert.True(body.Disposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => invoker.SendAsync(request, CancellationToken.None));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => invoker.SendAsync(
+            new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content },
+            CancellationToken.None));
+        Assert.Equal(0, inner.Calls);
+    }
+
+    /// <summary>
+    /// A body that loads in time is left as it is, also when the wait for it could have been cut.
+    /// </summary>
+    [Fact]
+    public async Task A_body_that_loads_in_time_is_not_disposed()
+    {
+        var inner = new RecordingHandler(failFirst: 1);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        var body = new GatedStream("payload");
+        var content = new StreamContent(body);
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        var call = invoker.SendAsync(request, cts.Token);
+        body.Release();
+        await Within(call);
+        await call;
+
+        Assert.False(body.Disposed);
+        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+        Assert.Equal("payload", await content.ReadAsStringAsync());
+    }
+
+    /// <summary>
+    /// A content that is still being loaded is not loaded a second time. A second send waits for
+    /// the read that is under way, and both go out with the whole body.
+    /// </summary>
+    /// <remarks>
+    /// Measured before: the second send rewound the stream and started its own read beside the
+    /// first one, 2 reads where there is 1 now.
+    /// </remarks>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_second_send_while_the_body_is_still_loading_waits_for_the_same_read(bool liveToken)
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        var body = new GatedStream("payload");
+        var content = new StreamContent(body);
+        HttpRequestMessage Request() => new(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        var first = invoker.SendAsync(Request(), cts.Token);
+        var second = invoker.SendAsync(Request(), liveToken ? cts.Token : CancellationToken.None);
+
+        // Each send runs on this thread up to its first wait, so both are waiting by now.
+        Assert.Equal(1, body.Reads);
+
+        body.Release();
+        await Within(Task.WhenAll(first, second));
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await second).StatusCode);
+        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+        Assert.False(body.Disposed);
+    }
+
+    /// <summary>
+    /// A token that is already cancelled ends the call before the body is touched.
+    /// </summary>
+    /// <remarks>
+    /// Measured before: the read was started on the caller's stream and left behind.
+    /// </remarks>
+    [Fact]
+    public async Task A_token_cancelled_before_the_call_starts_no_read()
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var body = new StalledStream();
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new StreamContent(body) };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoker.SendAsync(request, cts.Token));
+
+        Assert.False(body.ReadStarted.Task.IsCompleted);
+        Assert.False(body.Disposed);
+        Assert.Equal(0, inner.Calls);
+    }
+
+    // Sends a body whose first read cancels the caller's token, so the wait is given up before it
+    // starts. Kept in its own method so nothing here keeps the request or its content alive.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<DoomedStream> SendABodyThatIsGivenUpAtOnce()
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        using var cts = new CancellationTokenSource();
+        var body = new DoomedStream(cts.Cancel);
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = new StreamContent(body) };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoker.SendAsync(request, cts.Token));
+        Assert.Equal(0, inner.Calls);
+        return body;
+    }
+
+    /// <summary>
+    /// A read that fails after the handler gave up on it has its failure looked at, so it does not
+    /// come back later as an unobserved task exception.
+    /// </summary>
+    /// <remarks>
+    /// The token is cancelled from inside the first read. Core then ends the wait without ever
+    /// looking at the read, so only the handler's own observer sees the failure. Measured with that
+    /// observer taken out: one UnobservedTaskException per read.
+    /// </remarks>
+    [Fact]
+    public async Task A_read_that_fails_after_it_was_given_up_is_observed()
+    {
+        var marker = "given up " + Guid.NewGuid().ToString("N");
+        var seen = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> count = (_, e) =>
+        {
+            if (e.Exception.ToString().Contains(marker)) Interlocked.Increment(ref seen);
+        };
+        TaskScheduler.UnobservedTaskException += count;
+        try
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                var body = await SendABodyThatIsGivenUpAtOnce();
+                body.Fail(new IOException(marker));
+            }
+
+            // The failed reads finish on the pool. Give them a turn, then let the finalizers run.
+            for (var i = 0; i < 5; i++)
+            {
+                await Task.Delay(50);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            Assert.Equal(0, Volatile.Read(ref seen));
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= count;
+        }
     }
 
     /// <summary>
