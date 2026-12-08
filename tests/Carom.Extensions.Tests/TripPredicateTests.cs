@@ -153,5 +153,63 @@ namespace Carom.Extensions.Tests
 
             Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
         }
+
+        // Throws InvalidCastException on anything but DependencyDownException.
+        private static bool CastingPredicate(Exception ex) =>
+            ((DependencyDownException)ex).Message.Length > 0;
+
+        [Fact]
+        public void A_predicate_that_throws_counts_as_a_failure_and_keeps_the_callers_exception()
+        {
+            var key = "predicate-throws-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(failures: 2, trackingLast: 4)
+                .When(CastingPredicate)
+                .WithClock(() => 100L * System.Diagnostics.Stopwatch.Frequency)
+                .HalfOpenAfter(TimeSpan.FromMinutes(10));
+
+            var callerFailure = new ArgumentException("not the type the predicate casts to");
+
+            var first = Assert.Throws<ArgumentException>(() =>
+                cushion.Execute<int>(() => throw callerFailure));
+            Assert.Same(callerFailure, first);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+
+            var second = Assert.Throws<ArgumentException>(() =>
+                cushion.Execute<int>(() => throw callerFailure));
+            Assert.Same(callerFailure, second);
+
+            // Both were recorded as failures, so the second one opened the circuit.
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+            Assert.Throws<CircuitOpenException>(() => cushion.Execute(() => 1));
+        }
+
+        [Fact]
+        public async Task A_predicate_that_throws_counts_as_a_failure_and_keeps_the_callers_exception_async()
+        {
+            var key = "predicate-throws-async-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(failures: 2, trackingLast: 4)
+                .When(CastingPredicate)
+                .WithClock(() => 100L * System.Diagnostics.Stopwatch.Frequency)
+                .HalfOpenAfter(TimeSpan.FromMinutes(10));
+
+            var callerFailure = new ArgumentException("not the type the predicate casts to");
+            Func<Task<int>> failing = async () =>
+            {
+                await Task.Yield();
+                throw callerFailure;
+            };
+
+            var first = await Assert.ThrowsAsync<ArgumentException>(() => cushion.ExecuteAsync(failing));
+            Assert.Same(callerFailure, first);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+
+            var second = await Assert.ThrowsAsync<ArgumentException>(() => cushion.ExecuteAsync(failing));
+            Assert.Same(callerFailure, second);
+
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+            await Assert.ThrowsAsync<CircuitOpenException>(() => cushion.ExecuteAsync(() => Task.FromResult(1)));
+        }
     }
 }

@@ -4,6 +4,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Threading.Tasks;
 using Carom.Extensions;
 using Xunit;
 
@@ -98,6 +99,87 @@ namespace Carom.Extensions.Tests
             Assert.Throws<CircuitOpenException>(() =>
                 CaromCushionExtensions.Shot(() => { probed = true; return 1; }, cushion, retries: 0));
             Assert.False(probed, "a second probe ran before the restarted delay elapsed");
+        }
+
+        // The shape that throws in practice: a cast that assumes one exception type.
+        private static bool CastingPredicate(Exception ex) =>
+            ((InvalidOperationException)ex).Message.Length > 0;
+
+        // A cushion on the fake clock whose predicate throws InvalidCastException on
+        // anything but InvalidOperationException, tripped open by one included failure.
+        private static Cushion OpenedCushionWithCastingPredicate(Func<long> clock, out string key)
+        {
+            key = "probe-predicate-throws-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(failures: 1, trackingLast: 1)
+                .When(CastingPredicate)
+                .WithClock(clock)
+                .HalfOpenAfter(Delay);
+
+            Assert.Throws<InvalidOperationException>(() =>
+                cushion.Execute<int>(() => throw new InvalidOperationException("down")));
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+            return cushion;
+        }
+
+        [Fact]
+        public void A_predicate_that_throws_during_the_probe_reopens_and_keeps_the_callers_exception()
+        {
+            var now = Seconds(100);
+            var cushion = OpenedCushionWithCastingPredicate(() => now, out var key);
+
+            now += Seconds(31); // delay elapses, next call becomes the probe
+            var probeFailure = new TimeoutException("still down");
+            var thrown = Assert.Throws<TimeoutException>(() =>
+                cushion.Execute<int>(() => throw probeFailure));
+
+            // The caller sees its own exception, not the predicate's InvalidCastException.
+            Assert.Same(probeFailure, thrown);
+
+            // A failed probe: back to Open, not left in HalfOpen.
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            // With a new delay. 29 seconds after the probe is 60 after the first
+            // open, so only a restarted delay still rejects here.
+            now += Seconds(29);
+            var probed = false;
+            Assert.Throws<CircuitOpenException>(() =>
+                cushion.Execute(() => { probed = true; return 1; }));
+            Assert.False(probed, "a second probe ran before the restarted delay elapsed");
+
+            // Once the new delay passes, the next probe runs and closes the circuit.
+            now += Seconds(2);
+            Assert.Equal(42, cushion.Execute(() => 42));
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
+
+        [Fact]
+        public async Task A_predicate_that_throws_during_the_async_probe_reopens_and_keeps_the_callers_exception()
+        {
+            var now = Seconds(100);
+            var cushion = OpenedCushionWithCastingPredicate(() => now, out var key);
+
+            now += Seconds(31);
+            var probeFailure = new TimeoutException("still down");
+            var thrown = await Assert.ThrowsAsync<TimeoutException>(() =>
+                cushion.ExecuteAsync<int>(async () =>
+                {
+                    await Task.Yield();
+                    throw probeFailure;
+                }));
+
+            Assert.Same(probeFailure, thrown);
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            now += Seconds(29);
+            var probed = false;
+            await Assert.ThrowsAsync<CircuitOpenException>(() =>
+                cushion.ExecuteAsync(() => { probed = true; return Task.FromResult(1); }));
+            Assert.False(probed, "a second probe ran before the restarted delay elapsed");
+
+            now += Seconds(2);
+            Assert.Equal(42, await cushion.ExecuteAsync(() => Task.FromResult(42)));
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
         }
     }
 }

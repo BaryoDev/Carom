@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -287,6 +288,142 @@ namespace Carom.Extensions.Tests
             Assert.Equal(CircuitState.Open, Cushion.GetState(key));
             Assert.Throws<CircuitOpenException>(() =>
                 CaromCushionExtensions.Shot(() => 42, cushion, retries: 0));
+        }
+
+        #endregion
+
+        #region One Decision Per Call
+
+        [Fact]
+        public void Cushion_ClosedByAnotherProbeMidCall_RunsTheCall()
+        {
+            // No threads: the other caller runs inside this caller's clock read,
+            // the one CanAttemptReset makes while the circuit is Open.
+            long now = 0;
+            var armed = false;
+            var otherProbes = 0;
+            var key = "closed-mid-call-" + Guid.NewGuid();
+            Cushion cushion = default;
+            cushion = Cushion.ForService(key)
+                .OpenAfter(1, 1)
+                .WithClock(() =>
+                {
+                    if (!armed) return now;
+                    armed = false;
+                    var stale = now;                 // read just before the delay passed
+                    now += 2 * Stopwatch.Frequency;  // the delay passes
+                    otherProbes += cushion.Execute(() => 1); // another caller's probe closes the circuit
+                    return stale;
+                })
+                .HalfOpenAfter(TimeSpan.FromSeconds(1));
+
+            Assert.Throws<IOException>(() => cushion.Execute<int>(() => throw new IOException("down")));
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            armed = true;
+            var result = cushion.Execute(() => 7);
+
+            Assert.Equal(1, otherProbes);
+            Assert.Equal(7, result);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
+
+        [Fact]
+        public async Task Cushion_ClosedByAnotherProbeMidCall_RunsTheCallAsync()
+        {
+            long now = 0;
+            var armed = false;
+            var otherProbes = 0;
+            var key = "closed-mid-call-async-" + Guid.NewGuid();
+            Cushion cushion = default;
+            cushion = Cushion.ForService(key)
+                .OpenAfter(1, 1)
+                .WithClock(() =>
+                {
+                    if (!armed) return now;
+                    armed = false;
+                    var stale = now;
+                    now += 2 * Stopwatch.Frequency;
+                    // The clock is synchronous, so the other caller is. The caller under test is async.
+                    otherProbes += cushion.Execute(() => 1);
+                    return stale;
+                })
+                .HalfOpenAfter(TimeSpan.FromSeconds(1));
+
+            await Assert.ThrowsAsync<IOException>(() =>
+                cushion.ExecuteAsync<int>(() => throw new IOException("down")));
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            armed = true;
+            var result = await cushion.ExecuteAsync(() => Task.FromResult(7));
+
+            Assert.Equal(1, otherProbes);
+            Assert.Equal(7, result);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
+
+        [Fact]
+        public void Cushion_CallArrivingDuringTheProbe_IsRejected()
+        {
+            long now = 0;
+            var key = "during-probe-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(1, 1)
+                .WithClock(() => now)
+                .HalfOpenAfter(TimeSpan.FromSeconds(1));
+
+            Assert.Throws<IOException>(() => cushion.Execute<int>(() => throw new IOException("down")));
+            now += 2 * Stopwatch.Frequency;
+
+            var secondRan = false;
+            CircuitState? duringProbe = null;
+            Exception? secondCaller = null;
+            var result = cushion.Execute(() =>
+            {
+                // A second caller arrives while this probe holds HalfOpen.
+                duringProbe = Cushion.GetState(key);
+                secondCaller = Record.Exception(() => cushion.Execute(() => { secondRan = true; return 0; }));
+                return 9;
+            });
+
+            Assert.Equal(CircuitState.HalfOpen, duringProbe);
+            Assert.IsType<CircuitOpenException>(secondCaller);
+            Assert.False(secondRan, "a second call ran while the probe was in flight");
+            Assert.Equal(9, result);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
+
+        [Fact]
+        public async Task Cushion_CallArrivingDuringTheProbe_IsRejectedAsync()
+        {
+            long now = 0;
+            var key = "during-probe-async-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(1, 1)
+                .WithClock(() => now)
+                .HalfOpenAfter(TimeSpan.FromSeconds(1));
+
+            await Assert.ThrowsAsync<IOException>(() =>
+                cushion.ExecuteAsync<int>(() => throw new IOException("down")));
+            now += 2 * Stopwatch.Frequency;
+
+            var secondRan = false;
+            CircuitState? duringProbe = null;
+            Exception? secondCaller = null;
+            var result = await cushion.ExecuteAsync(async () =>
+            {
+                await Task.Yield();
+                duringProbe = Cushion.GetState(key);
+                secondCaller = await Record.ExceptionAsync(() =>
+                    cushion.ExecuteAsync(() => { secondRan = true; return Task.FromResult(0); }));
+                return 9;
+            });
+
+            Assert.Equal(CircuitState.HalfOpen, duringProbe);
+            Assert.IsType<CircuitOpenException>(secondCaller);
+            Assert.False(secondRan, "a second call ran while the probe was in flight");
+            Assert.Equal(9, result);
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
         }
 
         #endregion
