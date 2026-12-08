@@ -115,11 +115,14 @@ namespace Carom.Http
         /// read is given up.
         ///
         /// A stream that ignores Dispose keeps its read. That read runs until the stream ends or
-        /// fails. It holds up to this many bytes plus one copy buffer of about 128 KiB, a declared
-        /// Content-Length within the bound is allocated whole before the first byte arrives, and
-        /// nothing caps how many such reads can be left. Do not read such a stream again while
-        /// that read runs, through a new content either: the two reads split the body between
-        /// them, and the handler cannot see that.
+        /// fails. It holds a buffer for up to this many bytes of body plus one copy buffer of about
+        /// 128 KiB. The bound counts the bytes of the body, not the memory that holds them: on
+        /// .NET 8 the buffer grows by doubling, so for a body of unknown length it can be larger
+        /// than the bytes read (measured: 1,280 KiB for 720 to 960 KiB of body under the default
+        /// 1 MiB bound). A declared Content-Length within the bound is allocated whole before the
+        /// first byte arrives, and nothing caps how many such reads can be left. Do not read such
+        /// a stream again while that read runs, through a new content either: the two reads split
+        /// the body between them, and the handler cannot see that.
         /// </remarks>
         public long MaxRetryBufferBytes
         {
