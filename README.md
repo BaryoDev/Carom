@@ -167,6 +167,16 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   The netstandard2.0 build has no `HttpRequestError` and keeps the old rule: every
   `HttpRequestException` is retried, and a POST is sent once. The typed `AllowResend` key is
   net8.0 only (the package ships netstandard2.0 and net8.0); on netstandard2.0 set `request.Properties[CaromHttpHandler.AllowResendOptionName]`.
+- A request that can be retried needs a body that can be sent again. A body already in memory (a
+  `ByteArrayContent`, including `StringContent`, or a `MultipartContent` of those) is sent again as
+  it is. Any other body is loaded into the content's own buffer first, up to `MaxRetryBufferBytes`
+  (default 1 MiB, from 0 to `int.MaxValue`). A body with a declared length over the bound is sent
+  once. One with no declared length that turns out to be over it fails the call.
+- The wait for that load ends when the caller's token is cancelled or the Bounce timeout runs out,
+  and the time it took comes out of the Bounce timeout. The load has no token to pass to the
+  stream, so the read itself is left behind, not cancelled: it runs until the stream ends, fails or
+  is disposed, and holds at most the bound. Dispose the stream, or do not reuse it, after a call
+  that was cancelled or timed out.
 - `Carom.Http` now depends on `Carom.Extensions` for `Cushion`.
 
 ### Fallback

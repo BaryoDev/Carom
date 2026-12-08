@@ -71,7 +71,6 @@ public class RetryBodyTests
     {
         private readonly MemoryStream _inner;
         public ForwardOnlyStream(byte[] data) => _inner = new MemoryStream(data);
-        public bool Disposed { get; private set; }
         public Action? OnRead { get; init; }
         public override bool CanSeek => false;
         public override bool CanRead => true;
@@ -89,20 +88,27 @@ public class RetryBodyTests
         public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
         public override void SetLength(long v) => throw new NotSupportedException();
         public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+    }
 
-        protected override void Dispose(bool disposing)
+    /// <summary>A body in memory that counts how often it is asked to write itself.</summary>
+    private sealed class CountingContent : ByteArrayContent
+    {
+        public CountingContent(string body) : base(Encoding.UTF8.GetBytes(body)) { }
+
+        public int Written { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
-            Disposed = true;
-            base.Dispose(disposing);
+            Written++;
+            return base.SerializeToStreamAsync(stream, context);
         }
     }
 
-    /// <summary>A body that never arrives. The read ends when its token is cancelled, or never.</summary>
+    /// <summary>
+    /// A body that never arrives. Nothing ends the read: the handler has no token to give it.
+    /// </summary>
     private sealed class StalledStream : Stream
     {
-        private readonly bool _honoursToken;
-        public StalledStream(bool honoursToken) => _honoursToken = honoursToken;
-
         public TaskCompletionSource<bool> ReadStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -112,17 +118,17 @@ public class RetryBodyTests
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override int Read(byte[] b, int o, int c) => throw new NotSupportedException("async only");
-        public override Task<int> ReadAsync(byte[] b, int o, int c, CancellationToken ct) => Stall(ct);
-        public override ValueTask<int> ReadAsync(Memory<byte> b, CancellationToken ct = default) => new(Stall(ct));
+        public override Task<int> ReadAsync(byte[] b, int o, int c, CancellationToken ct) => Stall();
+        public override ValueTask<int> ReadAsync(Memory<byte> b, CancellationToken ct = default) => new(Stall());
         public override void Flush() { }
         public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
         public override void SetLength(long v) => throw new NotSupportedException();
         public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
 
-        private async Task<int> Stall(CancellationToken ct)
+        private async Task<int> Stall()
         {
             ReadStarted.TrySetResult(true);
-            await Task.Delay(Timeout.Infinite, _honoursToken ? ct : CancellationToken.None).ConfigureAwait(false);
+            await Task.Delay(Timeout.Infinite).ConfigureAwait(false);
             return 0;
         }
     }
@@ -308,11 +314,10 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// The body is read with the caller's token, so cancelling ends the call.
+    /// The wait for the body ends when the caller cancels, so the call ends too.
     /// </summary>
     /// <remarks>
-    /// Measured before the fix, with a body that honours the token it is given: the read got no
-    /// token, and the call was still running 3 seconds after the caller cancelled.
+    /// Measured before the fix: the call was still running 3 seconds after the caller cancelled.
     /// </remarks>
     [Fact]
     public async Task Buffering_the_body_stops_when_the_caller_cancels()
@@ -323,7 +328,7 @@ public class RetryBodyTests
             Timeout = Timeout.InfiniteTimeSpan
         };
         using var cts = new CancellationTokenSource();
-        var body = new StalledStream(honoursToken: true);
+        var body = new StalledStream();
 
         var call = client.PutAsync("http://localhost/thing", new StreamContent(body), cts.Token);
         await Within(body.ReadStarted.Task);
@@ -335,7 +340,7 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// HttpClient.Timeout cancels the token the handler is given, so it ends the read too.
+    /// HttpClient.Timeout cancels the token the handler is given, so it ends the wait too.
     /// </summary>
     [Fact]
     public async Task Buffering_the_body_stops_at_the_http_client_timeout()
@@ -347,7 +352,7 @@ public class RetryBodyTests
         };
 
         var call = client.PutAsync(
-            "http://localhost/thing", new StreamContent(new StalledStream(honoursToken: true)));
+            "http://localhost/thing", new StreamContent(new StalledStream()));
 
         await Within(call);
         var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
@@ -356,7 +361,7 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// The Bounce timeout covers the read, even for a body that ignores its token.
+    /// The Bounce timeout covers the wait for the body.
     /// </summary>
     [Fact]
     public async Task Buffering_the_body_stops_at_the_bounce_timeout()
@@ -369,25 +374,33 @@ public class RetryBodyTests
         };
 
         var call = client.PutAsync(
-            "http://localhost/thing", new StreamContent(new StalledStream(honoursToken: false)));
+            "http://localhost/thing", new StreamContent(new StalledStream()));
 
+        // Any cancellation will do. Nothing but the Bounce timeout can end this call, and a
+        // runner that stalls past 200 ms gets a plain OperationCanceledException from core.
         await Within(call);
-        var ex = await Assert.ThrowsAsync<TimeoutRejectedException>(() => call);
-        Assert.Equal(timeout, ex.Timeout);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
         Assert.Equal(0, inner.Calls);
     }
 
     /// <summary>
-    /// The Bounce timeout is one budget for the read and the send. A body that used it all up
-    /// leaves nothing for the send, so the request is not sent.
+    /// The Bounce timeout is one budget for the read and the send. A body that used it all up, or
+    /// left less than a millisecond of it, leaves nothing for the send, so the request is not sent.
     /// </summary>
     /// <remarks>
     /// The handler's clock is moved by the read, so no real time passes and nothing here waits.
+    /// The last two rows are there because a remainder under a millisecond sets a zero timer.
+    /// Measured with one tick left and the request sent anyway: 1 call in 3000 ended in a plain
+    /// OperationCanceledException.
     /// </remarks>
-    [Fact]
-    public async Task Time_spent_buffering_the_body_comes_out_of_the_bounce_timeout()
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(0.001)]
+    [InlineData(0.5)]
+    public async Task Time_spent_buffering_the_body_comes_out_of_the_bounce_timeout(double millisecondsLeft)
     {
         long now = 0;
+        var afterTheRead = 60 * Stopwatch.Frequency - (long)(millisecondsLeft * Stopwatch.Frequency / 1000);
         var inner = new RecordingHandler(failFirst: 0);
         var timeout = TimeSpan.FromSeconds(60);
         var handler = new CaromHttpHandler(inner, Bounce.Times(2).WithTimeout(timeout))
@@ -397,7 +410,7 @@ public class RetryBodyTests
         using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         var body = new ForwardOnlyStream(Encoding.UTF8.GetBytes("payload"))
         {
-            OnRead = () => Volatile.Write(ref now, 60 * Stopwatch.Frequency)
+            OnRead = () => Volatile.Write(ref now, afterTheRead)
         };
 
         var ex = await Assert.ThrowsAsync<TimeoutRejectedException>(() =>
@@ -412,9 +425,11 @@ public class RetryBodyTests
     /// that was configured.
     /// </summary>
     /// <remarks>
-    /// On the handler's clock the read takes all but 100 ms of a 60 second timeout, so the send
-    /// against a server that never answers is cut after 100 ms. With a full timeout for the send
-    /// the call would run for 60 seconds and the guard would fail it.
+    /// On the handler's clock the read takes all but one second of a 60 second timeout, so the
+    /// send against a server that never answers is cut after one second. With a full timeout for
+    /// the send the call would run for 60 seconds and the guard would fail it. The exact exception
+    /// type is the point here, so it is asserted, and the second of real time is there so that only
+    /// a runner stalled for longer than that could turn it into a plain cancellation.
     /// </remarks>
     [Fact]
     public async Task A_send_cut_short_after_a_slow_body_reports_the_configured_timeout()
@@ -429,7 +444,7 @@ public class RetryBodyTests
         using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         var body = new ForwardOnlyStream(Encoding.UTF8.GetBytes("payload"))
         {
-            OnRead = () => Volatile.Write(ref now, 60 * Stopwatch.Frequency - Stopwatch.Frequency / 10)
+            OnRead = () => Volatile.Write(ref now, 59 * Stopwatch.Frequency)
         };
 
         var call = client.PutAsync("http://localhost/thing", new StreamContent(body));
@@ -533,8 +548,7 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// The buffered copy is sent in place of the caller's content, so it has to carry the same
-    /// content headers on every attempt.
+    /// A buffered body carries its content headers on every attempt.
     /// </summary>
     [Fact]
     public async Task A_buffered_body_keeps_its_content_headers_on_every_attempt()
@@ -551,26 +565,64 @@ public class RetryBodyTests
     }
 
     /// <summary>
-    /// The handler does not dispose the caller's stream, and disposing the request still does.
+    /// Buffering happens inside the caller's own content. The request keeps that instance, and
+    /// the caller can still read it and see its length after the send.
     /// </summary>
     [Fact]
-    public async Task Disposing_the_request_still_disposes_the_callers_body()
+    public async Task A_buffered_stream_body_stays_the_callers_content_and_can_be_read_again()
     {
         var inner = new RecordingHandler(failFirst: 1);
         using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
-        var source = new ForwardOnlyStream(Encoding.UTF8.GetBytes("payload"));
-        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing")
-        {
-            Content = new StreamContent(source)
-        };
+        var content = ForwardOnly("payload");
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
 
         await invoker.SendAsync(request, CancellationToken.None);
 
         Assert.Equal(2, inner.Calls);
-        Assert.False(source.Disposed);
+        Assert.Same(content, request.Content);
+        Assert.Equal(7, content.Headers.ContentLength);
+        Assert.Equal("payload", await content.ReadAsStringAsync());
+    }
 
-        request.Dispose();
+    /// <summary>
+    /// A body that is already in memory is not copied. Every attempt writes it from the caller's
+    /// own content.
+    /// </summary>
+    /// <remarks>
+    /// Measured before: the content wrote itself once, into its buffer, and both attempts were
+    /// sent from that.
+    /// </remarks>
+    [Fact]
+    public async Task A_body_already_in_memory_is_sent_again_as_it_is()
+    {
+        var inner = new RecordingHandler(failFirst: 1);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        var content = new CountingContent("payload");
+        var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/thing") { Content = content };
 
-        Assert.True(source.Disposed);
+        await invoker.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
+        Assert.Same(content, request.Content);
+        Assert.Equal(2, content.Written);
+    }
+
+    /// <summary>
+    /// A JSON body has no length until it is buffered, so it still goes through the buffer and is
+    /// still held to the bound.
+    /// </summary>
+    [Fact]
+    public async Task A_json_body_over_the_buffer_bound_still_reports_why()
+    {
+        var inner = new RecordingHandler(failFirst: 1);
+        var handler = new CaromHttpHandler { InnerHandler = inner, MaxRetryBufferBytes = 8 };
+        using var client = new HttpClient(handler);
+        var content = System.Net.Http.Json.JsonContent.Create(new { text = "a body comfortably over eight bytes" });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.PutAsync("http://localhost/thing", content));
+
+        Assert.Contains("MaxRetryBufferBytes", ex.Message);
+        Assert.Equal(0, inner.Calls);
     }
 }

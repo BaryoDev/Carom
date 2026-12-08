@@ -178,21 +178,31 @@ public class CaromHttpHandlerFeatureTests
     };
 
     // The same as above for a response that is not a transient status, and for the send-once
-    // path. Measured before the fix with an inner handler that ignores its token: the caller got
-    // TimeoutRejectedException and the late response was never disposed.
+    // path. The caller's token gives up on the attempt here, which core treats exactly as it
+    // treats the timeout, and it needs no timer. Measured before the fix with an inner handler
+    // that ignores its token: the late response was never disposed.
     [Theory]
     [InlineData(false, HttpStatusCode.OK)]
     [InlineData(true, HttpStatusCode.OK)]
     [InlineData(true, HttpStatusCode.ServiceUnavailable)]
-    public async Task Any_response_that_arrives_after_the_timeout_gave_up_is_disposed(
+    public async Task Any_response_that_arrives_after_the_call_was_given_up_is_disposed(
         bool sentOnce, HttpStatusCode status)
     {
         var late = new TaskCompletionSource<HttpResponseMessage>();
-        var inner = new ScriptedHandler((_, _) => late.Task);
-        var handler = new CaromHttpHandler(inner, Quick(0).WithTimeout(TimeSpan.FromMilliseconds(100)));
+        var sent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new ScriptedHandler((_, _) =>
+        {
+            sent.TrySetResult(true);
+            return late.Task;
+        });
+        var handler = new CaromHttpHandler(inner, Quick(0));
+        using var invoker = new HttpMessageInvoker(handler, disposeHandler: false);
+        using var cts = new CancellationTokenSource();
 
-        await Assert.ThrowsAsync<TimeoutRejectedException>(
-            () => Send(handler, sentOnce ? PostStream() : Get()));
+        var call = invoker.SendAsync(sentOnce ? PostStream() : Get(), cts.Token);
+        Assert.Same(sent.Task, await Task.WhenAny(sent.Task, Task.Delay(TimeSpan.FromSeconds(30))));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
 
         var response = new TrackedResponse(status, "late");
         late.SetResult(response);
@@ -215,6 +225,54 @@ public class CaromHttpHandlerFeatureTests
         var tracked = Assert.IsType<TrackedResponse>(response);
         Assert.False(tracked.Disposed);
         Assert.Equal("body 1", await response.Content.ReadAsStringAsync());
+    }
+
+    private static readonly AsyncLocal<object?> Watched = new();
+
+    // A request that is sent once with no breaker has nothing to retry and nothing to count, so
+    // a 503 is a plain result: nothing is thrown and caught on the way to the caller. Run with a
+    // token that can be cancelled and with one that cannot, because the handler keeps hold of the
+    // attempt only in the first case.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_503_on_a_request_sent_once_with_no_breaker_throws_nothing_on_the_way(bool liveToken)
+    {
+        var inner = ScriptedHandler.Statuses(_ => HttpStatusCode.ServiceUnavailable);
+        var handler = new CaromHttpHandler(inner, Quick(0));
+        using var invoker = new HttpMessageInvoker(handler, disposeHandler: false);
+        using var cts = new CancellationTokenSource();
+        var token = liveToken ? cts.Token : CancellationToken.None;
+
+        // First-chance exceptions are raised on the thread that throws, so the marker picks out
+        // the ones thrown inside this test's own calls and ignores tests running beside it.
+        var mine = new object();
+        var thrown = 0;
+        EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs> count = (_, _) =>
+        {
+            if (ReferenceEquals(Watched.Value, mine)) Interlocked.Increment(ref thrown);
+        };
+        AppDomain.CurrentDomain.FirstChanceException += count;
+        try
+        {
+            Watched.Value = mine;
+
+            var response = await invoker.SendAsync(PostStream(), token);
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.False(Assert.IsType<TrackedResponse>(response).Disposed);
+            Assert.Equal("body 1", await response.Content.ReadAsStringAsync());
+            Assert.Equal(0, Volatile.Read(ref thrown));
+
+            // The control: the same status on the retry path does throw, so the counter can see it.
+            await Assert.ThrowsAsync<TransientHttpException>(() => invoker.SendAsync(Get(), token));
+            Assert.True(Volatile.Read(ref thrown) > 0);
+        }
+        finally
+        {
+            Watched.Value = null;
+            AppDomain.CurrentDomain.FirstChanceException -= count;
+        }
     }
 
     [Fact]
