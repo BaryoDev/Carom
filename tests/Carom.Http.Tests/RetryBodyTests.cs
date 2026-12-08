@@ -229,6 +229,37 @@ public class RetryBodyTests
     }
 
     /// <summary>
+    /// A content whose serializer blocks its caller until the test lets it go, then writes the
+    /// body. It counts how often it is asked to write itself.
+    /// </summary>
+    private sealed class BlockingContent : HttpContent
+    {
+        private readonly byte[] _body;
+        private int _calls;
+
+        public BlockingContent(string body) => _body = Encoding.UTF8.GetBytes(body);
+
+        public int Calls => Volatile.Read(ref _calls);
+        public ManualResetEventSlim Entered { get; } = new();
+        public ManualResetEventSlim EnteredAgain { get; } = new();
+        public ManualResetEventSlim Gate { get; } = new();
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            if (Interlocked.Increment(ref _calls) == 1) Entered.Set(); else EnteredAgain.Set();
+            Gate.Wait();
+            stream.Write(_body, 0, _body.Length);
+            return Task.CompletedTask;
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// A body whose first read runs a step and then waits until the test makes it fail.
     /// </summary>
     private sealed class DoomedStream : Stream
@@ -967,6 +998,51 @@ public class RetryBodyTests
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => invoker.SendAsync(Request(), CancellationToken.None));
         Assert.Equal(0, inner.Calls);
+    }
+
+    /// <summary>
+    /// Two threads that send one content at the same moment load it once. The second waits for
+    /// the first to start its read, then goes out with the same whole body.
+    /// </summary>
+    /// <remarks>
+    /// HttpContent is not made for this, and LoadIntoBufferAsync itself does not guard against
+    /// it, but the handler says a content is not loaded a second time while a load is under way.
+    /// Measured before, with the first serializer held on its thread: the second send entered the
+    /// serializer beside it, 2 calls where there is 1 now. The half second is how long the test
+    /// gives the second send to get that far, and it is only waited out when the handler holds
+    /// the second send back.
+    /// </remarks>
+    [Fact]
+    public async Task Two_sends_of_one_content_at_the_same_moment_load_it_once()
+    {
+        var inner = new RecordingHandler(failFirst: 0);
+        using var invoker = new HttpMessageInvoker(new CaromHttpHandler { InnerHandler = inner });
+        var content = new BlockingContent("payload");
+        HttpRequestMessage Request() => new(HttpMethod.Put, "http://localhost/thing") { Content = content };
+
+        // Each send runs on its own thread up to its first wait, which is inside the serializer.
+        Task<HttpResponseMessage>? first = null, second = null;
+        var one = new Thread(() => first = invoker.SendAsync(Request(), CancellationToken.None)) { IsBackground = true };
+        var two = new Thread(() => second = invoker.SendAsync(Request(), CancellationToken.None)) { IsBackground = true };
+        try
+        {
+            one.Start();
+            Assert.True(content.Entered.Wait(Guard));
+            two.Start();
+            content.EnteredAgain.Wait(TimeSpan.FromMilliseconds(500));
+        }
+        finally
+        {
+            content.Gate.Set();
+        }
+
+        Assert.True(one.Join(Guard));
+        Assert.True(two.Join(Guard));
+        await Within(Task.WhenAll(first!, second!));
+        Assert.Equal(1, content.Calls);
+        Assert.Equal(HttpStatusCode.OK, (await first!).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await second!).StatusCode);
+        Assert.Equal(new[] { "payload", "payload" }, inner.Bodies);
     }
 
     /// <summary>

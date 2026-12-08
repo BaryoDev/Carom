@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FileStream` or `NetworkStream`, is not affected.
 - A content whose body is still being loaded is not loaded a second time. A second send of it
   through the handler waits for the read that is under way, and fails if that read is given up.
+  That holds for two threads that send one content at the same moment too.
 - A body read error was reported as "exceeded MaxRetryBufferBytes". Only a body over the bound
   gets that message now. Any other failure reaches the caller as it was thrown. On netstandard2.0
   a content that throws a bare `HttpRequestException` of its own is still reported as too big,

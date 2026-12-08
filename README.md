@@ -182,7 +182,8 @@ request.Options.Set(CaromHttpHandler.AllowResend, true);
   threw and the read ended well later. A load that finished in time leaves the content as it is,
   and a token that is already cancelled starts no read.
 - A content that is still loading is not loaded a second time. A second send of it waits for the
-  same read, and fails if that read is given up.
+  same read, and fails if that read is given up. That holds for two threads that send one content
+  at the same moment too.
 - A stream that ignores `Dispose` keeps its read after the call has ended. That read runs until the
   stream ends or fails. It holds up to `MaxRetryBufferBytes` plus one copy buffer of about 128 KiB,
   a declared `Content-Length` within the bound is allocated whole before the first byte arrives, and
