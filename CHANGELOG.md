@@ -89,6 +89,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the fallback never retried. A fallback now applies only to an action whose result
   type is exactly its own. The failure of a void action reaches the caller.
 
+### Fixed - Carom.Extensions
+
+- A `Cushion` trip predicate (`When`) that threw during the half-open probe left the breaker in
+  HalfOpen, and every later call got `CircuitOpenException` until `Cushion.Reset` or eviction.
+  On a closed circuit its exception replaced the caller's and no failure was recorded. A
+  predicate that throws is now treated as if no predicate were set for that exception: the
+  default decides (everything counts except cancellation, a `Bounce.WithTimeout` timeout
+  counts), the probe always leaves HalfOpen, and the caller gets its own exception, not the
+  predicate's.
+- `Cushion.Execute` and `ExecuteAsync` could throw `InvalidOperationException` ("Invalid circuit
+  state: Closed") when another caller's probe closed the circuit in the middle of the call. A
+  call now decides once: it runs if the circuit is closed and gets `CircuitOpenException`
+  otherwise.
+
 ## [2.1.0] - 2026-11-14
 
 ### Added
