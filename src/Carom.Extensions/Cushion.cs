@@ -53,9 +53,11 @@ namespace Carom.Extensions
         internal static bool DefaultShouldTrip(Exception ex) =>
             ex is TimeoutRejectedException || ex is not OperationCanceledException;
 
-        // Only called from catch blocks. A predicate that throws counts as a failure:
-        // its exception must not replace the caller's, and on the half-open probe it
-        // must not skip the transition out of HalfOpen.
+        // Only called from catch blocks. A predicate that throws is treated as if no
+        // predicate were set for that exception, so the default decides and plain
+        // cancellation still cannot open the circuit. The predicate's exception must
+        // not replace the caller's, and on the half-open probe it must not skip the
+        // transition out of HalfOpen.
         private bool TripsOn(Exception ex)
         {
             try
@@ -64,7 +66,7 @@ namespace Carom.Extensions
             }
             catch
             {
-                return true;
+                return DefaultShouldTrip(ex);
             }
         }
 
@@ -368,8 +370,9 @@ namespace Carom.Extensions
         /// calling code cannot open the circuit for a healthy dependency.
         /// Default: everything except OperationCanceledException, but a Bounce
         /// timeout (TimeoutRejectedException) counts as a failure.
-        /// If the predicate itself throws, the exception it was asked about counts
-        /// as a failure and the caller still gets that exception, not the predicate's.
+        /// A predicate that throws is treated as if no predicate were set for that
+        /// exception: the default decides, and the caller still gets its own
+        /// exception, not the predicate's.
         /// </summary>
         public CushionBuilder When(Func<Exception, bool> predicate)
         {

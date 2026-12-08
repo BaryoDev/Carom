@@ -17,8 +17,8 @@ has no breaker yet.
 dependency's fault. An exception the predicate rejects is rethrown and the circuit does not
 see it, so a bug in your calling code cannot open the circuit for a healthy service.
 
-If the predicate itself throws, the exception it was asked about counts as a failure. The
-caller still gets that exception, not the predicate's.
+A predicate that throws is treated as if no predicate were set for that exception: the
+default below decides, and the caller still gets its own exception, not the predicate's.
 
 The default counts everything except `OperationCanceledException`, with one exception to
 that: `TimeoutRejectedException` (a `Bounce.WithTimeout` timeout) counts.

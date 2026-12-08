@@ -179,7 +179,8 @@ namespace Carom.Extensions.Tests
                 cushion.Execute<int>(() => throw callerFailure));
             Assert.Same(callerFailure, second);
 
-            // Both were recorded as failures, so the second one opened the circuit.
+            // The predicate threw, so the default decided, and the default counts
+            // everything but plain cancellation. The second failure opened the circuit.
             Assert.Equal(CircuitState.Open, Cushion.GetState(key));
             Assert.Throws<CircuitOpenException>(() => cushion.Execute(() => 1));
         }
@@ -210,6 +211,62 @@ namespace Carom.Extensions.Tests
 
             Assert.Equal(CircuitState.Open, Cushion.GetState(key));
             await Assert.ThrowsAsync<CircuitOpenException>(() => cushion.ExecuteAsync(() => Task.FromResult(1)));
+        }
+
+        [Fact]
+        public void A_predicate_that_throws_does_not_let_cancellation_open_the_circuit()
+        {
+            var key = "predicate-throws-cancel-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(failures: 2, trackingLast: 4)
+                .When(CastingPredicate)
+                .WithClock(() => 100L * System.Diagnostics.Stopwatch.Frequency)
+                .HalfOpenAfter(TimeSpan.FromMinutes(10));
+
+            using var cts = new System.Threading.CancellationTokenSource();
+            cts.Cancel();
+            var cancellation = new OperationCanceledException(cts.Token);
+
+            // Twice the threshold, the full width of the window.
+            for (int i = 0; i < 4; i++)
+            {
+                var thrown = Assert.Throws<OperationCanceledException>(() =>
+                    cushion.Execute<int>(() => throw cancellation));
+                Assert.Same(cancellation, thrown);
+                Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+            }
+
+            Assert.Equal(42, cushion.Execute(() => 42));
+        }
+
+        [Fact]
+        public async Task A_predicate_that_throws_does_not_let_cancellation_open_the_circuit_async()
+        {
+            var key = "predicate-throws-cancel-async-" + Guid.NewGuid();
+            var cushion = Cushion.ForService(key)
+                .OpenAfter(failures: 2, trackingLast: 4)
+                .When(CastingPredicate)
+                .WithClock(() => 100L * System.Diagnostics.Stopwatch.Frequency)
+                .HalfOpenAfter(TimeSpan.FromMinutes(10));
+
+            using var cts = new System.Threading.CancellationTokenSource();
+            cts.Cancel();
+            var cancellation = new OperationCanceledException(cts.Token);
+            Func<Task<int>> cancelled = async () =>
+            {
+                await Task.Yield();
+                throw cancellation;
+            };
+
+            for (int i = 0; i < 4; i++)
+            {
+                var thrown = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                    cushion.ExecuteAsync(cancelled));
+                Assert.Same(cancellation, thrown);
+                Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+            }
+
+            Assert.Equal(42, await cushion.ExecuteAsync(() => Task.FromResult(42)));
         }
     }
 }

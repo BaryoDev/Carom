@@ -181,5 +181,61 @@ namespace Carom.Extensions.Tests
             Assert.Equal(42, await cushion.ExecuteAsync(() => Task.FromResult(42)));
             Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
         }
+
+        [Fact]
+        public void A_cancelled_probe_with_a_predicate_that_throws_is_abandoned_not_left_half_open()
+        {
+            var now = Seconds(100);
+            var cushion = OpenedCushionWithCastingPredicate(() => now, out var key);
+
+            now += Seconds(31);
+            var cancellation = new OperationCanceledException("caller gave up");
+            var thrown = Assert.Throws<OperationCanceledException>(() =>
+                cushion.Execute<int>(() => throw cancellation));
+            Assert.Same(cancellation, thrown);
+
+            // The predicate threw, the default does not count cancellation, so the
+            // probe is inconclusive: back to Open, not Closed, not left in HalfOpen.
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            // With a restarted delay, like any other abandoned probe.
+            now += Seconds(29);
+            var probed = false;
+            Assert.Throws<CircuitOpenException>(() =>
+                cushion.Execute(() => { probed = true; return 1; }));
+            Assert.False(probed, "a second probe ran before the restarted delay elapsed");
+
+            now += Seconds(2);
+            Assert.Equal(42, cushion.Execute(() => 42));
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
+
+        [Fact]
+        public async Task A_cancelled_async_probe_with_a_predicate_that_throws_is_abandoned_not_left_half_open()
+        {
+            var now = Seconds(100);
+            var cushion = OpenedCushionWithCastingPredicate(() => now, out var key);
+
+            now += Seconds(31);
+            var cancellation = new OperationCanceledException("caller gave up");
+            var thrown = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                cushion.ExecuteAsync<int>(async () =>
+                {
+                    await Task.Yield();
+                    throw cancellation;
+                }));
+            Assert.Same(cancellation, thrown);
+            Assert.Equal(CircuitState.Open, Cushion.GetState(key));
+
+            now += Seconds(29);
+            var probed = false;
+            await Assert.ThrowsAsync<CircuitOpenException>(() =>
+                cushion.ExecuteAsync(() => { probed = true; return Task.FromResult(1); }));
+            Assert.False(probed, "a second probe ran before the restarted delay elapsed");
+
+            now += Seconds(2);
+            Assert.Equal(42, await cushion.ExecuteAsync(() => Task.FromResult(42)));
+            Assert.Equal(CircuitState.Closed, Cushion.GetState(key));
+        }
     }
 }
