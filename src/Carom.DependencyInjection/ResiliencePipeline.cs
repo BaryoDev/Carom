@@ -31,6 +31,10 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Executes an action through the resilience pipeline.
+        /// An action that returns a Task or ValueTask is still a synchronous call here: the
+        /// task is its result, and the strategies see only the call that returns it. A task
+        /// that fails later is not retried, timed out or given a fallback. Use ExecuteAsync
+        /// for asynchronous work.
         /// </summary>
         /// <typeparam name="T">The return type.</typeparam>
         /// <param name="action">The action to execute.</param>
@@ -105,6 +109,8 @@ namespace Carom.DependencyInjection
         /// <returns>The result of the action.</returns>
         public Task<T> ExecuteAsync<T>(Func<Task<T>> action, CancellationToken ct = default)
         {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+
             return ExecuteAsync(_ => action(), ct);
         }
 
@@ -138,6 +144,8 @@ namespace Carom.DependencyInjection
         /// <param name="ct">Cancellation token.</param>
         public Task ExecuteAsync(Func<Task> action, CancellationToken ct = default)
         {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+
             return ExecuteAsync(_ => action(), ct);
         }
     }
