@@ -135,13 +135,17 @@ namespace Carom
         /// The timeout is enforced only by the asynchronous ShotAsync overloads.
         /// Passing a Bounce with a timeout to a synchronous Shot overload throws
         /// InvalidOperationException, because the sync path cannot enforce it.
+        /// The timeout is delivered by a timer on the thread pool, like every .NET timer. While
+        /// every pool thread is blocked it cannot fire, and the call ends when a thread is free.
         /// </summary>
-        /// <param name="timeout">The timeout duration. Must be positive.</param>
+        /// <param name="timeout">The timeout duration. At least 1 millisecond and at most
+        /// int.MaxValue milliseconds, counted in whole milliseconds.</param>
         /// <returns>A new Bounce configuration with the specified timeout.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is zero, negative, shorter
+        /// than 1 millisecond or longer than int.MaxValue milliseconds.</exception>
         public Bounce WithTimeout(TimeSpan timeout)
         {
-            if (timeout <= TimeSpan.Zero)
-                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            CheckTimeout(timeout);
             return new Bounce(Retries, BaseDelay, timeout, DisableJitter, ShouldBounce, _maxDelay, _o);
         }
 
@@ -160,6 +164,23 @@ namespace Carom
         {
             if (hint == null) throw new ArgumentNullException(nameof(hint));
             return new Bounce(Retries, BaseDelay, Timeout, DisableJitter, ShouldBounce, _maxDelay, new Opts(hint, _o?.Sleep));
+        }
+
+        // One rule for every way a timeout gets in: WithTimeout on both Bounce types and the
+        // timeout parameter of ShotAsync. Same messages as AddTimeout in Carom.DependencyInjection.
+        internal static void CheckTimeout(TimeSpan timeout)
+        {
+            if (timeout <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            // The runtime counts a timeout in whole milliseconds and drops the rest, so anything
+            // under 1 ms is a timeout of zero, which cancels the call as soon as the timer runs.
+            var milliseconds = (long)timeout.TotalMilliseconds;
+            if (milliseconds < 1)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be at least 1 millisecond");
+            // CancelAfter takes at most int.MaxValue milliseconds on the older runtimes
+            // netstandard2.0 reaches. Past its limit it throws on every call.
+            if (milliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout cannot exceed int.MaxValue milliseconds");
         }
 
         // Test seam: replaces Task.Delay so a fake clock can observe and release the waits.
@@ -305,13 +326,17 @@ namespace Carom
         /// The timeout is enforced only by the asynchronous ShotAsync overloads.
         /// Passing a Bounce with a timeout to a synchronous Shot overload throws
         /// InvalidOperationException, because the sync path cannot enforce it.
+        /// The timeout is delivered by a timer on the thread pool, like every .NET timer. While
+        /// every pool thread is blocked it cannot fire, and the call ends when a thread is free.
         /// </summary>
-        /// <param name="timeout">The timeout duration. Must be positive.</param>
+        /// <param name="timeout">The timeout duration. At least 1 millisecond and at most
+        /// int.MaxValue milliseconds, counted in whole milliseconds.</param>
         /// <returns>A new Bounce configuration with the specified timeout.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">The timeout is zero, negative, shorter
+        /// than 1 millisecond or longer than int.MaxValue milliseconds.</exception>
         public Bounce<T> WithTimeout(TimeSpan timeout)
         {
-            if (timeout <= TimeSpan.Zero)
-                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            Bounce.CheckTimeout(timeout);
             return new Bounce<T>(Retries, BaseDelay, timeout, DisableJitter, ShouldBounce, ShouldRetryResult, _maxDelay, _o);
         }
 

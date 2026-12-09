@@ -5,7 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.2.0] - 2026-12-08
+## [Unreleased]
+
+### Changed - Carom
+
+- `Bounce.WithTimeout`, `Bounce<T>.WithTimeout` and the `timeout` parameter of `Carom.ShotAsync`
+  throw `ArgumentOutOfRangeException` for a timeout shorter than 1 millisecond or longer than
+  `int.MaxValue` milliseconds, counted in whole milliseconds. Those values were accepted before
+  and failed later. The runtime drops the fraction of a millisecond, so a timeout under 1 ms was a
+  timeout of zero: it raced the action and ended about one fast call in fifteen with
+  `TimeoutRejectedException` (measured, .NET 8). A timeout past the timer's limit, such as
+  `TimeSpan.MaxValue`, made every `ShotAsync` call throw `ArgumentOutOfRangeException` for a
+  parameter named `delay`. A timeout between `int.MaxValue` and 4,294,967,294 milliseconds (about
+  25 to 49.7 days) worked on .NET 8 and is rejected too, because older runtimes do not take it.
+  Zero and negative values were already rejected. The rule and the messages are the ones
+  `ResiliencePipelineBuilder.AddTimeout` has had since 2.2.0.
+- `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
+  27KB. The tested bound stays at 28KB.
+
 
 ### Added - Carom.Http
 
