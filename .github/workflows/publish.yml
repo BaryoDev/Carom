@@ -10,10 +10,6 @@ on:
         description: "Version to publish (e.g. 1.4.0)"
         required: true
         type: string
-      create_tag:
-        description: "Create git tag for this version?"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -130,20 +126,14 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
-      # A tag push already has its tag.
-      - name: Create Git Tag
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.create_tag == 'true' }}
-        run: |
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          git tag -a "v$VERSION" -m "Release v$VERSION"
-          git push origin "v$VERSION"
-
+      # No tag step: the "release tags" ruleset lets only repo admins create a v* tag, so
+      # the workflow token cannot. A release starts from a v* tag pushed on master. A
+      # dispatch publishes without a tag or a GitHub release.
       # Lists what was actually packed. The previous list was written by hand, named six
       # packages and omitted Carom.DependencyInjection, which is the same drift that kept
       # that package unpublished (#33). One derived list, not two hand-kept ones.
       - name: Create GitHub Release
-        if: ${{ github.event_name == 'push' || github.event.inputs.create_tag == 'true' }}
+        if: ${{ github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
