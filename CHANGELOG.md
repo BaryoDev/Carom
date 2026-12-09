@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ArgumentNullException` for a null action, as the overloads with a token do. They threw
   `NullReferenceException` from inside the pipeline, where a retry strategy retried it.
 
+- `AddFallback` on the asynchronous path: the fallback now answers for an
+  `OperationCanceledException` that is not the caller's, such as the `TimeoutRejectedException`
+  of a `Bounce` timeout in a retry added after it, or an `HttpClient` timeout. `ExecuteAsync`
+  rethrew every `OperationCanceledException`, while the synchronous `Execute` and `PocketAsync`
+  gave the fallback. A call whose own token is cancelled still throws the cancellation, and a
+  fallback added after `AddTimeout` still lets the `TimeoutException` through.
+
 ### Documentation - Carom.DependencyInjection
 
 - The key argument of `AddCircuitBreaker(key, Cushion)`, `AddBulkhead(key, Compartment)` and

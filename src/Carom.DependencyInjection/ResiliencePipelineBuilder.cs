@@ -136,6 +136,10 @@ namespace Carom.DependencyInjection
         /// It applies only to an action whose result type is exactly <typeparamref name="TResult"/>.
         /// A void action, or an action with another result type, has no value the fallback
         /// could stand in for, so its failure reaches the caller.
+        /// The fallback answers for every exception, including an
+        /// <see cref="OperationCanceledException"/> the action or an inner strategy throws for
+        /// its own reasons, such as a Bounce timeout. The one exception is ExecuteAsync with a
+        /// token the caller has cancelled: that cancellation reaches the caller.
         /// </summary>
         /// <typeparam name="TResult">The result type to provide fallback for.</typeparam>
         /// <param name="fallback">Function that provides the fallback value given the exception.</param>

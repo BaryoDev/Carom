@@ -387,7 +387,10 @@ namespace Carom.DependencyInjection
             {
                 return await action(ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            // Only the caller giving up passes the fallback by. A cancellation with the caller's
+            // token still live is a failure like any other: a Bounce timeout, an HttpClient
+            // timeout. The synchronous path and PocketAsync treat it the same way.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
