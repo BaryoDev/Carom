@@ -72,6 +72,7 @@ namespace Carom
             var delay = baseDelay ?? JitterStrategy.DefaultBaseDelay;
             var previousDelay = delay;
             Exception? lastException = null;
+            var judging = false;
 
             for (int attempt = 0; attempt <= retries; attempt++)
             {
@@ -79,8 +80,13 @@ namespace Carom
                 {
                     var result = action();
 
-                    // Check if we should retry based on result
-                    if (shouldRetryResult != null && shouldRetryResult(result))
+                    // Check if we should retry based on result. The flag tells the catch below
+                    // that an exception thrown here came from the predicate, not the action: it
+                    // goes to the caller as it is and the action is not run again.
+                    judging = shouldRetryResult != null;
+                    var retryResult = judging && shouldRetryResult!(result);
+                    judging = false;
+                    if (retryResult)
                     {
 
                         // Check if we have retries left
@@ -99,7 +105,7 @@ namespace Carom
 
                     return result;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!judging)
                 {
                     lastException = ex;
 
@@ -384,6 +390,7 @@ namespace Carom
             var delay = baseDelay ?? JitterStrategy.DefaultBaseDelay;
             var previousDelay = delay;
             Exception? lastException = null;
+            var judging = false;
 
             for (int attempt = 0; attempt <= retries; attempt++)
             {
@@ -417,8 +424,13 @@ namespace Carom
                         result = await task.ConfigureAwait(false);
                     }
 
-                    // Check if we should retry based on result
-                    if (shouldRetryResult != null && shouldRetryResult(result))
+                    // Check if we should retry based on result. The flag tells the catch below
+                    // that an exception thrown here came from the predicate, not the action: it
+                    // goes to the caller as it is and the action is not run again.
+                    judging = shouldRetryResult != null;
+                    var retryResult = judging && shouldRetryResult!(result);
+                    judging = false;
+                    if (retryResult)
                     {
 
                         // Check if we have retries left
@@ -444,7 +456,7 @@ namespace Carom
                         throw new TimeoutRejectedException(timeout.Value);
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!judging)
                 {
                     lastException = ex;
 
@@ -622,7 +634,18 @@ namespace Carom
         private static bool ShouldRetryException(Exception ex, Func<Exception, bool>? shouldBounce)
         {
             if (ex is OperationCanceledException && !(ex is TimeoutRejectedException)) return false;
-            return shouldBounce == null || shouldBounce(ex);
+            if (shouldBounce == null) return true;
+
+            try
+            {
+                return shouldBounce(ex);
+            }
+            catch
+            {
+                // The predicate runs inside the catch for the action's exception. If it throws,
+                // the caller must still get the exception the action threw, so do not retry.
+                return false;
+            }
         }
 
         /// <summary>

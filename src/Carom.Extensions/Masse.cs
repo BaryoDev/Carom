@@ -73,6 +73,8 @@ namespace Carom.Extensions
 
         /// <summary>
         /// Sets a predicate to determine if hedging should continue based on intermediate results.
+        /// A predicate that throws ends the call with its exception: no further attempt starts
+        /// and the attempts still running are cancelled.
         /// </summary>
         /// <param name="predicate">Predicate that returns true to continue hedging.</param>
         /// <returns>A new Masse configuration with the specified predicate.</returns>
