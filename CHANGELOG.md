@@ -25,6 +25,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one failure alone, and now throws the `AggregateException` with both. Cancelling the caller's
   token still throws the cancellation, and the losers a winning attempt cancels are still not
   reported.
+- `ShotWithHedgingAsync`: a `Masse.When` predicate that throws was recorded as a failed attempt.
+  The successful result was dropped, the remaining hedges went out, and the caller got an
+  `AggregateException` that blamed the dependency. The call now ends with the predicate's
+  exception, no further attempt starts, and the attempts still running are cancelled.
+
+### Fixed - Carom
+
+- A result predicate (`WhenResult`, `shouldRetryResult`) that throws was taken for a failed
+  attempt, so `Carom.Shot` and `Carom.ShotAsync` ran an action that had already succeeded again,
+  up to the retry count, before the predicate's exception reached the caller. The action now runs
+  once and the predicate's exception goes to the caller as it is.
+- A retry predicate (`When`, `shouldBounce`) that throws replaced the exception the action threw.
+  It now counts as "do not retry", and the caller gets the action's exception. This also applies
+  where the predicate is handed on to core: `CaromHttpHandler`, the `Carom.Extensions` `Shot`
+  overloads and `AddRetry` in `Carom.DependencyInjection`.
+
+### Changed - Carom
+
+- `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
+  27KB. The tested bound stays at 28KB. `Carom.Extensions.dll` is 60,928 bytes, the 59.5KB the
+  README already states.
 
 ## [2.2.0] - 2026-12-08
 

@@ -235,6 +235,61 @@ namespace Carom.Extensions.Tests
             Assert.Equal("success", result);
         }
 
+        // A hedging predicate that throws is a bug in the predicate. It used to be recorded as a
+        // failed attempt: the result was dropped and the next hedge went out.
+        [Fact]
+        public async Task Masse_ShouldHedgeThrows_NoMoreAttempts_PredicateExceptionReachesCaller()
+        {
+            var attempts = 0;
+            var bug = new FormatException("predicate bug");
+
+            var thrown = await Assert.ThrowsAsync<FormatException>(() =>
+                CaromMasseExtensions.ShotWithHedgingAsync<string>(
+                    _ => { Interlocked.Increment(ref attempts); return Task.FromResult("ok"); },
+                    Masse.WithAttempts(3).After(TimeSpan.FromMilliseconds(1)).When(_ => throw bug)));
+
+            Assert.Same(bug, thrown);
+            Assert.Equal(1, attempts);
+        }
+
+        // The same on the path after the last hedge is out, and the attempt still in flight is
+        // cancelled, because nothing will read its result.
+        [Fact]
+        public async Task Masse_ShouldHedgeThrowsAfterTheLastHedge_CancelsTheAttemptStillRunning()
+        {
+            var first = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondCancelled = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var attempts = 0;
+
+            var call = CaromMasseExtensions.ShotWithHedgingAsync<string>(
+                async ct =>
+                {
+                    if (Interlocked.Increment(ref attempts) == 1) return await first.Task;
+                    secondStarted.SetResult(0);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        secondCancelled.SetResult(0);
+                        throw;
+                    }
+                    return "second";
+                },
+                Masse.WithAttempts(2).After(TimeSpan.FromMilliseconds(1)).When(_ => throw new FormatException("predicate bug")));
+
+            await secondStarted.Task;
+            first.SetResult("first");
+
+            // The call ends on the predicate's exception, without waiting for the second attempt.
+            Assert.Same(call, await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(5))));
+            await Assert.ThrowsAsync<FormatException>(() => call);
+            Assert.Same(secondCancelled.Task, await Task.WhenAny(secondCancelled.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+            Assert.Equal(2, attempts);
+        }
+
         [Fact]
         public void Masse_Configuration_BuildsCorrectly()
         {
