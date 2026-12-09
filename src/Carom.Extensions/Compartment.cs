@@ -88,6 +88,9 @@ namespace Carom.Extensions
 
             try
             {
+                // The semaphore can hand over a slot after the token was cancelled, when the
+                // release gets in before the wait hears of it. The caller has given up by then.
+                ct.ThrowIfCancellationRequested();
                 return await action().ConfigureAwait(false);
             }
             finally
