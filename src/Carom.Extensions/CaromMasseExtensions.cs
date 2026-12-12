@@ -67,24 +67,10 @@ namespace Carom.Extensions
                     var finishedTask = await Task.WhenAny(tasks).ConfigureAwait(false);
                     tasks.Remove(finishedTask);
 
+                    T result;
                     try
                     {
-                        var result = await finishedTask.ConfigureAwait(false);
-
-                        // Check if we should continue hedging
-                        if (config.ShouldHedge == null || !config.ShouldHedge(result))
-                        {
-                            if (config.CancelPendingOnSuccess)
-                            {
-                                linkedCts.Cancel();
-                                ObserveRemainingTasks(tasks);
-                            }
-                            return result;
-                        }
-
-                        // Result wasn't satisfactory; keep it and wait out the delay
-                        lastResult = result;
-                        haveResult = true;
+                        result = await finishedTask.ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -97,7 +83,23 @@ namespace Carom.Extensions
                         {
                             exceptions.Add(ex);
                         }
+                        continue;
                     }
+
+                    // Check if we should continue hedging
+                    if (!WantsAnother(config, result, linkedCts, tasks))
+                    {
+                        if (config.CancelPendingOnSuccess)
+                        {
+                            linkedCts.Cancel();
+                            ObserveRemainingTasks(tasks);
+                        }
+                        return result;
+                    }
+
+                    // Result wasn't satisfactory; keep it and wait out the delay
+                    lastResult = result;
+                    haveResult = true;
                 }
 
                 // Launch next hedged attempt
@@ -113,24 +115,10 @@ namespace Carom.Extensions
                 var completedTask = await Task.WhenAny(tasks).ConfigureAwait(false);
                 tasks.Remove(completedTask);
 
+                T result;
                 try
                 {
-                    var result = await completedTask.ConfigureAwait(false);
-
-                    // Check if we should accept this result
-                    if (config.ShouldHedge == null || !config.ShouldHedge(result))
-                    {
-                        if (config.CancelPendingOnSuccess)
-                        {
-                            linkedCts.Cancel();
-                            ObserveRemainingTasks(tasks);
-                        }
-                        return result;
-                    }
-
-                    // Result wasn't satisfactory, keep it and try the next
-                    lastResult = result;
-                    haveResult = true;
+                    result = await completedTask.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -140,12 +128,28 @@ namespace Carom.Extensions
                 {
                     // That includes a cancellation the attempt raised itself, such as an
                     // HttpClient timeout. This method cancels the attempts only on its way
-                    // out with a result, so none of its own cancellations can arrive here.
+                    // out, so none of its own cancellations can arrive here.
                     lock (exceptions)
                     {
                         exceptions.Add(ex);
                     }
+                    continue;
                 }
+
+                // Check if we should accept this result
+                if (!WantsAnother(config, result, linkedCts, tasks))
+                {
+                    if (config.CancelPendingOnSuccess)
+                    {
+                        linkedCts.Cancel();
+                        ObserveRemainingTasks(tasks);
+                    }
+                    return result;
+                }
+
+                // Result wasn't satisfactory, keep it and try the next
+                lastResult = result;
+                haveResult = true;
             }
 
             // All attempts either failed or returned an unsatisfactory result.
@@ -183,6 +187,28 @@ namespace Carom.Extensions
             CancellationToken ct = default)
         {
             return ShotWithHedgingAsync(_ => action(), config, ct);
+        }
+
+        /// <summary>
+        /// Asks the hedging predicate whether the result calls for another attempt. It is called
+        /// outside the try that awaits the attempt, so a predicate that throws is not counted
+        /// as a failed attempt: the attempts still running are cancelled, no new one starts,
+        /// and the predicate's exception goes to the caller.
+        /// </summary>
+        private static bool WantsAnother<T>(Masse config, T result, CancellationTokenSource linkedCts, List<Task<T>> tasks)
+        {
+            if (config.ShouldHedge == null) return false;
+
+            try
+            {
+                return config.ShouldHedge(result);
+            }
+            catch
+            {
+                linkedCts.Cancel();
+                ObserveRemainingTasks(tasks);
+                throw;
+            }
         }
 
         private static void ObserveRemainingTasks<T>(List<Task<T>> tasks, Task<T>? excludeTask = null)
