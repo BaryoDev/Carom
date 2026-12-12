@@ -22,8 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   got `InvalidOperationException` ("Hedging completed with no attempts"). Such an attempt now counts
   as a failed attempt wherever it finishes: one failure is thrown as it is, several come in an
   `AggregateException`. A call where one attempt failed and another was dropped used to throw the
-  one failure alone, and now throws the `AggregateException` with both. Cancelling the caller's
-  token still throws the cancellation, and the losers a winning attempt cancels are still not
+  one failure alone, and now throws the `AggregateException` with both. A call where one
+  attempt returned a result `ShouldHedge` rejects and the last attempt ended in its own cancellation used to return that
+  result, and now throws the cancellation, as any other exception already did. A `ShouldHedge`
+  delegate that throws `OperationCanceledException` now comes in the `AggregateException` too.
+  Cancelling the caller's token still throws the cancellation, and the losers a winning attempt cancels are still not
   reported.
 
 ## [2.2.0] - 2026-12-08
