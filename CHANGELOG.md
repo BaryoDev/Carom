@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README size for `Carom.DependencyInjection` is 24.5KB (25,088 bytes in Release). It said
   21.5KB, and the 2.2.0 build was already 24KB.
 
+## [2.2.0] - 2026-12-08
 
 ### Added - Carom.Http
 
