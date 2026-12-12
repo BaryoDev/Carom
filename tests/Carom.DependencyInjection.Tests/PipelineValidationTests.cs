@@ -118,5 +118,17 @@ namespace Carom.DependencyInjection.Tests
                 () => pipeline.ExecuteAsync((Func<Task>)null!));
             Assert.Equal("action", ex.ParamName);
         }
+
+        [Fact]
+        public void ExecuteAsync_void_with_a_token_rejects_a_null_action_at_the_call()
+        {
+            var pipeline = new ResiliencePipelineBuilder("t")
+                .AddRetry(Bounce.Times(1).WithDelay(TimeSpan.FromMilliseconds(1)))
+                .Build();
+
+            var ex = Assert.Throws<ArgumentNullException>(
+                () => { _ = pipeline.ExecuteAsync((Func<CancellationToken, Task>)null!); });
+            Assert.Equal("action", ex.ParamName);
+        }
     }
 }

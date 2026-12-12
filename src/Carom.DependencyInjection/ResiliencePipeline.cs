@@ -121,15 +121,15 @@ namespace Carom.DependencyInjection
         /// </summary>
         /// <param name="action">The async action to execute.</param>
         /// <param name="ct">Cancellation token.</param>
-        public async Task ExecuteAsync(Func<CancellationToken, Task> action, CancellationToken ct = default)
+        public Task ExecuteAsync(Func<CancellationToken, Task> action, CancellationToken ct = default)
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            await ExecuteAsync<NoResult?>(async token =>
+            return ExecuteAsync<NoResult?>(async token =>
             {
                 await action(token).ConfigureAwait(false);
                 return null;
-            }, ct).ConfigureAwait(false);
+            }, ct);
         }
 
         /// <summary>
