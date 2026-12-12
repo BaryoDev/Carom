@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
   27KB. The tested bound stays at 28KB.
 
+## [2.2.0] - 2026-12-08
 
 ### Added - Carom.Http
 
