@@ -76,7 +76,9 @@ namespace Carom.Extensions
         {
             // Pass the whole Bounce so every field, present and future, reaches core.
             var effective = bounce.ShouldBounce == null ? bounce.When(DefaultShouldBounce) : bounce;
-            return global::Carom.Carom.ShotAsync(() => compartment.ExecuteAsync(action, ct), effective, ct);
+            // The token core hands over is cancelled by the Bounce timeout as well as by ct, so a
+            // call that times out while it is queued leaves the queue and never runs its action.
+            return global::Carom.Carom.ShotAsync(token => compartment.ExecuteAsync(action, token), effective, ct);
         }
     }
 }

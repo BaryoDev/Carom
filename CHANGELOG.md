@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed - Carom.Extensions
+
+- `CaromCompartmentExtensions.ShotAsync` with a `Bounce` that has a timeout: a call that timed out
+  while it waited in the bulkhead queue kept its queue place, took the slot when one came free and
+  ran its action, after the caller had been given `TimeoutRejectedException`. The timeout now ends
+  the queue wait. The queue place is given back and the action is not started.
+- A bulkhead call whose token was cancelled while it was queued could still be handed the slot,
+  when the release came in the same moment as the cancellation, and then ran its action. It now
+  gives the slot back and throws `OperationCanceledException` without starting the action.
+- `CaromMasseExtensions.ShotWithHedgingAsync`: an attempt that ended in an
+  `OperationCanceledException` of its own, such as an `HttpClient` timeout, was dropped when it
+  finished after the last hedge had been launched. With every attempt ending that way the caller
+  got `InvalidOperationException` ("Hedging completed with no attempts"). Such an attempt now counts
+  as a failed attempt wherever it finishes: one failure is thrown as it is, several come in an
+  `AggregateException`. A call where one attempt failed and another was dropped used to throw the
+  one failure alone, and now throws the `AggregateException` with both. A call where one
+  attempt returned a result `ShouldHedge` rejects and the last attempt ended in its own cancellation used to return that
+  result, and now throws the cancellation, as any other exception already did. A `ShouldHedge`
+  delegate that throws `OperationCanceledException` now comes in the `AggregateException` too.
+  Cancelling the caller's token still throws the cancellation, and the losers a winning attempt cancels are still not
+  reported.
+
 ## [2.2.0] - 2026-12-08
 
 ### Added - Carom.Http

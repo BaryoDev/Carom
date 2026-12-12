@@ -136,12 +136,11 @@ namespace Carom.Extensions
                 {
                     throw;
                 }
-                catch (OperationCanceledException)
-                {
-                    // Internal cancellation, ignore
-                }
                 catch (Exception ex)
                 {
+                    // That includes a cancellation the attempt raised itself, such as an
+                    // HttpClient timeout. This method cancels the attempts only on its way
+                    // out with a result, so none of its own cancellations can arrive here.
                     lock (exceptions)
                     {
                         exceptions.Add(ex);
