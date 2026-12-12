@@ -112,5 +112,28 @@ namespace Carom.DependencyInjection.Tests
             }));
             Assert.Equal(0, _used);
         }
+
+        // Passes before and after: a retry with a Bounce timeout added before the fallback
+        // hands the fallback the timeout's token, as AddTimeout does, so the timeout reaches
+        // the caller as a TimeoutRejectedException.
+        [Fact]
+        public async Task A_fallback_inside_a_Bounce_timeout_still_reports_the_timeout()
+        {
+            var pipeline = new ResiliencePipelineBuilder("bounce-timeout-then-fallback")
+                .AddRetry(Bounce.Times(0).WithTimeout(TimeSpan.FromMilliseconds(50)))
+                .AddFallback<int>(_ =>
+                {
+                    Interlocked.Increment(ref _used);
+                    return -1;
+                })
+                .Build();
+
+            await Assert.ThrowsAsync<TimeoutRejectedException>(() => pipeline.ExecuteAsync(async token =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return 1;
+            }));
+            Assert.Equal(0, _used);
+        }
     }
 }

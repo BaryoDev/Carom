@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a `Bounce` timeout in a retry added after it, or an `HttpClient` timeout. `ExecuteAsync`
   rethrew every `OperationCanceledException`, while the synchronous `Execute` and `PocketAsync`
   gave the fallback. A call whose own token is cancelled still throws the cancellation, and a
-  fallback added after `AddTimeout` still lets the `TimeoutException` through.
+  fallback added after `AddTimeout` still lets the `TimeoutException` through, as one added
+  after `AddRetry` with a `Bounce` timeout lets the `TimeoutRejectedException` through.
 
 ### Documentation - Carom.DependencyInjection
 

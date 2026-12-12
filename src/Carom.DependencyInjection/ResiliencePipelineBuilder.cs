@@ -138,8 +138,11 @@ namespace Carom.DependencyInjection
         /// could stand in for, so its failure reaches the caller.
         /// The fallback answers for every exception, including an
         /// <see cref="OperationCanceledException"/> the action or an inner strategy throws for
-        /// its own reasons, such as a Bounce timeout. The one exception is ExecuteAsync with a
-        /// token the caller has cancelled: that cancellation reaches the caller.
+        /// its own reasons, such as a Bounce timeout. A cancellation reaches the caller whenever
+        /// the token the fallback receives is cancelled. That is the caller's own token passed to
+        /// ExecuteAsync, and also the timeout of a strategy added before the fallback
+        /// (<c>AddTimeout</c>, or <c>AddRetry</c> with a Bounce timeout): the call is over, so the
+        /// timeout is what the caller hears.
         /// </summary>
         /// <typeparam name="TResult">The result type to provide fallback for.</typeparam>
         /// <param name="fallback">Function that provides the fallback value given the exception.</param>
