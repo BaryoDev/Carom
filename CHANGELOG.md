@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed - Carom.DependencyInjection
+
+- `ResiliencePipelineBuilder.AddFallback` throws `ArgumentNullException` for a null fallback
+  function. It was accepted, and the first failing call threw `NullReferenceException`. A null
+  fallback value is still valid.
+- `AddCircuitBreaker(key, Cushion)`, `AddBulkhead(key, Compartment)` and `AddRateLimit(key,
+  Throttle)` throw `ArgumentException` for a configuration that was never built, which is the
+  default value of the struct. It was accepted, and every call through the pipeline threw
+  `ArgumentNullException` for a parameter named `key`.
+- `ResiliencePipeline.ExecuteAsync(Func<Task<T>>)` and `ExecuteAsync(Func<Task>)` throw
+  `ArgumentNullException` for a null action, as the overloads with a token do. They threw
+  `NullReferenceException` from inside the pipeline, where a retry strategy retried it.
+
+- `AddFallback` on the asynchronous path: the fallback now answers for an
+  `OperationCanceledException` that is not the caller's, such as the `TimeoutRejectedException`
+  of a `Bounce` timeout in a retry added after it, or an `HttpClient` timeout. `ExecuteAsync`
+  rethrew every `OperationCanceledException`, while the synchronous `Execute` and `PocketAsync`
+  gave the fallback. A call whose own token is cancelled still throws the cancellation, and a
+  fallback added after `AddTimeout` still lets the `TimeoutException` through, as one added
+  after `AddRetry` with a `Bounce` timeout lets the `TimeoutRejectedException` through.
+
+### Documentation - Carom.DependencyInjection
+
+- The key argument of `AddCircuitBreaker(key, Cushion)`, `AddBulkhead(key, Compartment)` and
+  `AddRateLimit(key, Throttle)` is not used: the state is kept under the key the configuration
+  was built with. The XML docs said it was the key. They now say what happens.
+- `AddCircuitBreaker` documents that its order with `AddTimeout` decides whether a dependency
+  that hangs opens the circuit: a breaker added before the timeout counts the `TimeoutException`,
+  one added after it does not.
+- `AddRetry(Bounce)` documents that a `Bounce` with a timeout works for `ExecuteAsync` only and
+  makes the synchronous `Execute` throw `InvalidOperationException`, as `Carom.Shot` does.
+- `Execute<T>` documents that an action returning a `Task` is run as a synchronous call, so the
+  strategies see only the call that returns the task.
+- The README size for `Carom.DependencyInjection` is 24.5KB (25,088 bytes in Release). It said
+  21.5KB, and the 2.2.0 build was already 24KB.
+
 ## [2.2.0] - 2026-12-08
 
 ### Added - Carom.Http

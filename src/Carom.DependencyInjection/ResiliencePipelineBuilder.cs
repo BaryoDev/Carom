@@ -37,6 +37,10 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Adds retry strategy with custom Bounce configuration.
+        /// A Bounce with a timeout (<see cref="Bounce.WithTimeout"/>) works for ExecuteAsync only.
+        /// The synchronous Execute throws <see cref="InvalidOperationException"/> on every call,
+        /// as Carom.Shot does, because a synchronous call cannot be timed out by the retry. Use
+        /// <see cref="AddTimeout"/> for a pipeline that is called both ways.
         /// </summary>
         /// <param name="config">The Bounce configuration.</param>
         /// <returns>This builder for chaining.</returns>
@@ -63,12 +67,24 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Adds circuit breaker strategy with custom Cushion configuration.
+        /// The breaker's state is kept under the service key the Cushion was built with
+        /// (Cushion.ForService). The <paramref name="serviceKey"/> argument is not used: two
+        /// pipelines given a Cushion for the same service share one breaker whatever this
+        /// argument says.
+        /// Order matters with <see cref="AddTimeout"/>. A breaker added before the timeout sees
+        /// the <see cref="TimeoutException"/> of a call that hangs and counts it as a failure. A
+        /// breaker added after the timeout runs inside it: at the timeout it sees the action's
+        /// cancellation, or nothing if the action ignores its token, and neither counts as a
+        /// failure. So a dependency that hangs does not open the circuit.
         /// </summary>
-        /// <param name="serviceKey">Unique key for the service/resource being protected.</param>
+        /// <param name="serviceKey">Not used. The key comes from <paramref name="config"/>.</param>
         /// <param name="config">The Cushion configuration.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentException">The Cushion was never built (it is the default
+        /// value of the struct).</exception>
         public ResiliencePipelineBuilder AddCircuitBreaker(string serviceKey, Cushion config)
         {
+            if (config.ServiceKey == null) throw NeverBuilt("Cushion.ForService", nameof(config));
             _strategies.Add(new CircuitBreakerStrategy(serviceKey, config));
             return this;
         }
@@ -120,12 +136,21 @@ namespace Carom.DependencyInjection
         /// It applies only to an action whose result type is exactly <typeparamref name="TResult"/>.
         /// A void action, or an action with another result type, has no value the fallback
         /// could stand in for, so its failure reaches the caller.
+        /// The fallback answers for every exception, including an
+        /// <see cref="OperationCanceledException"/> the action or an inner strategy throws for
+        /// its own reasons, such as a Bounce timeout. A cancellation reaches the caller whenever
+        /// the token the fallback receives is cancelled. That is the caller's own token passed to
+        /// ExecuteAsync, and also the timeout of a strategy added before the fallback
+        /// (<c>AddTimeout</c>, or <c>AddRetry</c> with a Bounce timeout): the call is over, so the
+        /// timeout is what the caller hears.
         /// </summary>
         /// <typeparam name="TResult">The result type to provide fallback for.</typeparam>
         /// <param name="fallback">Function that provides the fallback value given the exception.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentNullException">The fallback function is null.</exception>
         public ResiliencePipelineBuilder AddFallback<TResult>(Func<Exception, TResult> fallback)
         {
+            if (fallback == null) throw new ArgumentNullException(nameof(fallback));
             _strategies.Add(new FallbackStrategy<TResult>(fallback));
             return this;
         }
@@ -159,12 +184,17 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Adds bulkhead strategy with custom Compartment configuration.
+        /// The bulkhead's slots are kept under the resource key the Compartment was built with
+        /// (Compartment.ForResource). The <paramref name="resourceKey"/> argument is not used.
         /// </summary>
-        /// <param name="resourceKey">Unique key for the resource being protected.</param>
+        /// <param name="resourceKey">Not used. The key comes from <paramref name="config"/>.</param>
         /// <param name="config">The Compartment configuration.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentException">The Compartment was never built (it is the default
+        /// value of the struct).</exception>
         public ResiliencePipelineBuilder AddBulkhead(string resourceKey, Compartment config)
         {
+            if (config.ResourceKey == null) throw NeverBuilt("Compartment.ForResource", nameof(config));
             _strategies.Add(new BulkheadStrategy(resourceKey, config));
             return this;
         }
@@ -186,15 +216,25 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Adds rate limiting strategy with custom Throttle configuration.
+        /// The token bucket is kept under the service key the Throttle was built with
+        /// (Throttle.ForService). The <paramref name="serviceKey"/> argument is not used.
         /// </summary>
-        /// <param name="serviceKey">Unique key for the service being rate limited.</param>
+        /// <param name="serviceKey">Not used. The key comes from <paramref name="config"/>.</param>
         /// <param name="config">The Throttle configuration.</param>
         /// <returns>This builder for chaining.</returns>
+        /// <exception cref="ArgumentException">The Throttle was never built (it is the default
+        /// value of the struct).</exception>
         public ResiliencePipelineBuilder AddRateLimit(string serviceKey, Throttle config)
         {
+            if (config.ServiceKey == null) throw NeverBuilt("Throttle.ForService", nameof(config));
             _strategies.Add(new RateLimitStrategy(serviceKey, config));
             return this;
         }
+
+        // default(Cushion), default(Compartment) and default(Throttle) carry no key, and every
+        // call through them fails. Say so when the pipeline is put together.
+        private static ArgumentException NeverBuilt(string factory, string paramName) =>
+            new ArgumentException($"The configuration was never built. Create it with {factory}(...).", paramName);
 
         /// <summary>
         /// Builds the resilience pipeline.
