@@ -364,8 +364,7 @@ namespace Carom
             TimeSpan? maxDelay = null,
             Opts? extras = null)
         {
-            if (timeout.HasValue && timeout.Value <= TimeSpan.Zero)
-                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            if (timeout.HasValue) Bounce.CheckTimeout(timeout.Value);
             retries = Math.Max(0, retries);
 
             // Create linked token source if timeout specified OR if we have a real cancellation token
@@ -537,8 +536,7 @@ namespace Carom
             TimeSpan? maxDelay = null,
             Opts? extras = null)
         {
-            if (timeout.HasValue && timeout.Value <= TimeSpan.Zero)
-                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive");
+            if (timeout.HasValue) Bounce.CheckTimeout(timeout.Value);
             retries = Math.Max(0, retries);
 
             // Create linked token source if timeout specified OR if we have a real cancellation token
