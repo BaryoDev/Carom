@@ -109,6 +109,8 @@ namespace Carom
 
         /// <summary>
         /// Sets a predicate to determine which exceptions should trigger a retry.
+        /// A predicate that throws counts as "do not retry": the caller gets the exception
+        /// the action threw, not the predicate's.
         /// </summary>
         /// <param name="predicate">The exception predicate.</param>
         /// <returns>A new Bounce configuration with the specified predicate.</returns>
@@ -292,6 +294,8 @@ namespace Carom
 
         /// <summary>
         /// Sets a predicate to determine which exceptions should trigger a retry.
+        /// A predicate that throws counts as "do not retry": the caller gets the exception
+        /// the action threw, not the predicate's.
         /// </summary>
         /// <param name="predicate">The exception predicate.</param>
         /// <returns>A new Bounce configuration with the specified predicate.</returns>
@@ -300,6 +304,8 @@ namespace Carom
 
         /// <summary>
         /// Sets a predicate to determine which results should trigger a retry.
+        /// A predicate that throws ends the call with its exception. The action has succeeded
+        /// by then and is not run again.
         /// </summary>
         /// <param name="predicate">The result predicate (returns true to retry).</param>
         /// <returns>A new Bounce configuration with the specified result predicate.</returns>
