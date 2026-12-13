@@ -92,6 +92,81 @@ namespace Carom.Extensions.Tests
             Assert.All(ex.InnerExceptions, e => Assert.IsType<InvalidOperationException>(e));
         }
 
+        // An attempt that ends in a cancellation of its own (an HttpClient timeout is a
+        // TaskCanceledException) is a failed attempt. Once every hedge had been launched it
+        // was dropped as "internal cancellation", and the caller got
+        // InvalidOperationException("Hedging completed with no attempts").
+        [Fact]
+        public async Task Masse_AllAttemptsTimeOutOnTheirOwn_SurfacesTheTimeout()
+        {
+            var attempt = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var call = CaromMasseExtensions.ShotWithHedgingAsync<int>(_ => attempt.Task, Masse.WithAttempts(1));
+
+            attempt.SetException(new TaskCanceledException("inner timeout"));
+
+            var ex = await Assert.ThrowsAsync<TaskCanceledException>(() => call);
+            Assert.Equal("inner timeout", ex.Message);
+        }
+
+        [Fact]
+        public async Task Masse_EveryHedgedAttemptTimesOutOnItsOwn_ThrowsThemAll()
+        {
+            var attempts = new[]
+            {
+                new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously),
+            };
+            var started = 0;
+            var bothStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var call = CaromMasseExtensions.ShotWithHedgingAsync<int>(
+                _ =>
+                {
+                    var n = Interlocked.Increment(ref started);
+                    if (n == 2) bothStarted.SetResult(0);
+                    return attempts[n - 1].Task;
+                },
+                Masse.WithAttempts(2).After(TimeSpan.FromMilliseconds(1)));
+
+            // Both attempts fail after the last hedge is out, which is the path that dropped them.
+            await bothStarted.Task;
+            attempts[0].SetException(new TaskCanceledException("first timed out"));
+            attempts[1].SetException(new TaskCanceledException("second timed out"));
+
+            var ex = await Assert.ThrowsAsync<AggregateException>(() => call);
+            Assert.Equal(2, ex.InnerExceptions.Count);
+            Assert.All(ex.InnerExceptions, e => Assert.IsType<TaskCanceledException>(e));
+        }
+
+        // The cancellation this method causes itself stays hidden: the loser of a hedge is
+        // cancelled when the winner returns, and the caller sees only the result.
+        [Fact]
+        public async Task Masse_LoserCancelledByTheWinner_IsNotReported()
+        {
+            var started = 0;
+            var loserCancelled = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var result = await CaromMasseExtensions.ShotWithHedgingAsync<string>(
+                async ct =>
+                {
+                    if (Interlocked.Increment(ref started) == 2) return "hedge";
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        loserCancelled.SetResult(0);
+                        throw;
+                    }
+                    return "first";
+                },
+                Masse.WithAttempts(2).After(TimeSpan.FromMilliseconds(1)));
+
+            Assert.Equal("hedge", result);
+            await loserCancelled.Task;
+        }
+
         [Fact]
         public async Task Masse_SingleAttemptFails_ReturnsFromSurvivor()
         {
