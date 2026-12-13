@@ -205,7 +205,8 @@ namespace Carom.Extensions
             }
             catch
             {
-                linkedCts.Cancel();
+                // A cancellation callback that throws must not replace the predicate's exception.
+                try { linkedCts.Cancel(); } catch { }
                 ObserveRemainingTasks(tasks);
                 throw;
             }

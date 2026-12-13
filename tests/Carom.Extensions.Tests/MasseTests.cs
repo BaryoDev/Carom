@@ -252,6 +252,25 @@ namespace Carom.Extensions.Tests
             Assert.Equal(1, attempts);
         }
 
+        // Cancelling the attempts runs the callbacks registered on their token. One that throws
+        // used to replace the predicate's exception with an AggregateException.
+        [Fact]
+        public async Task Masse_ShouldHedgeThrows_ACancellationCallbackThatThrows_DoesNotReplaceIt()
+        {
+            var bug = new FormatException("predicate bug");
+
+            var thrown = await Assert.ThrowsAsync<FormatException>(() =>
+                CaromMasseExtensions.ShotWithHedgingAsync<string>(
+                    ct =>
+                    {
+                        ct.Register(() => throw new InvalidOperationException("callback bug"));
+                        return Task.FromResult("ok");
+                    },
+                    Masse.WithAttempts(3).After(TimeSpan.FromMilliseconds(1)).When(_ => throw bug)));
+
+            Assert.Same(bug, thrown);
+        }
+
         // The same on the path after the last hedge is out, and the attempt still in flight is
         // cancelled, because nothing will read its result.
         [Fact]
