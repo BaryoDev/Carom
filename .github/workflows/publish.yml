@@ -22,14 +22,23 @@ jobs:
     runs-on: ubuntu-latest
     environment: nuget-release
     permissions:
+      # For "Create GitHub Release", the last step. Nothing else writes to the repository.
       contents: write
       # Lets the runner mint the OIDC token nuget.org exchanges for a short-lived key.
       id-token: write
 
+    # Every action is pinned to a commit. A tag such as v4 can be moved to other code, and
+    # this job holds the write token and the NuGet OIDC permission. To update one, look the
+    # new tag up with `gh api repos/<owner>/<action>/git/ref/tags/<tag>` and change the sha
+    # and the comment together.
     steps:
-      - uses: actions/checkout@v4
+      # persist-credentials: false keeps the write token out of .git/config, where restore,
+      # build and test could read it. The fetch in "Resolve version" needs no token on a
+      # public repository, and the release step passes its token through GH_TOKEN.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Dispatch passes the version as an input. A tag push derives it from the tag, and only
       # accepts a commit that is on master, so a tag on a side branch cannot publish.
@@ -59,7 +68,7 @@ jobs:
           echo "Publishing $VERSION"
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: |
             8.0.x
@@ -110,7 +119,7 @@ jobs:
       # Trusted publishing: no long-lived key. Getting a key publishes nothing.
       - name: Exchange OIDC token for a short-lived NuGet key
         id: nuget_login
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_USER || 'arnelirobles' }}
 
