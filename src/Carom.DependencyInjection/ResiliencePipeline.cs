@@ -31,6 +31,10 @@ namespace Carom.DependencyInjection
 
         /// <summary>
         /// Executes an action through the resilience pipeline.
+        /// An action that returns a Task or ValueTask is still a synchronous call here: the
+        /// task is its result, and the strategies see only the call that returns it. A task
+        /// that fails later is not retried, timed out or given a fallback. Use ExecuteAsync
+        /// for asynchronous work.
         /// </summary>
         /// <typeparam name="T">The return type.</typeparam>
         /// <param name="action">The action to execute.</param>
@@ -105,6 +109,8 @@ namespace Carom.DependencyInjection
         /// <returns>The result of the action.</returns>
         public Task<T> ExecuteAsync<T>(Func<Task<T>> action, CancellationToken ct = default)
         {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+
             return ExecuteAsync(_ => action(), ct);
         }
 
@@ -115,15 +121,15 @@ namespace Carom.DependencyInjection
         /// </summary>
         /// <param name="action">The async action to execute.</param>
         /// <param name="ct">Cancellation token.</param>
-        public async Task ExecuteAsync(Func<CancellationToken, Task> action, CancellationToken ct = default)
+        public Task ExecuteAsync(Func<CancellationToken, Task> action, CancellationToken ct = default)
         {
             if (action == null) throw new ArgumentNullException(nameof(action));
 
-            await ExecuteAsync<NoResult?>(async token =>
+            return ExecuteAsync<NoResult?>(async token =>
             {
                 await action(token).ConfigureAwait(false);
                 return null;
-            }, ct).ConfigureAwait(false);
+            }, ct);
         }
 
         /// <summary>
@@ -138,6 +144,8 @@ namespace Carom.DependencyInjection
         /// <param name="ct">Cancellation token.</param>
         public Task ExecuteAsync(Func<Task> action, CancellationToken ct = default)
         {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+
             return ExecuteAsync(_ => action(), ct);
         }
     }
@@ -379,7 +387,10 @@ namespace Carom.DependencyInjection
             {
                 return await action(ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            // Only the caller giving up passes the fallback by. A cancellation with the caller's
+            // token still live is a failure like any other: a Bounce timeout, an HttpClient
+            // timeout. The synchronous path and PocketAsync treat it the same way.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
