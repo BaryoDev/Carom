@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-14
+
+### Fixed - Carom
+
+- A result predicate (`WhenResult`, `shouldRetryResult`) that throws was taken for a failed
+  attempt, so `Carom.Shot` and `Carom.ShotAsync` ran an action that had already succeeded again,
+  up to the retry count, before the predicate's exception reached the caller. The action now runs
+  once and the predicate's exception goes to the caller as it is.
+- A retry predicate (`When`, `shouldBounce`) that throws replaced the exception the action threw.
+  It now counts as "do not retry", and the caller gets the action's exception. This also applies
+  where the predicate is handed on to core: `CaromHttpHandler`, the `Carom.Extensions` `Shot`
+  overloads and `AddRetry` in `Carom.DependencyInjection`.
+
+### Fixed - Carom.Extensions
+
+- `CaromCompartmentExtensions.ShotAsync` with a `Bounce` that has a timeout: a call that timed out
+  while it waited in the bulkhead queue kept its queue place, took the slot when one came free and
+  ran its action, after the caller had been given `TimeoutRejectedException`. The timeout now ends
+  the queue wait. The queue place is given back and the action is not started.
+- A bulkhead call whose token was cancelled while it was queued could still be handed the slot,
+  when the release came in the same moment as the cancellation, and then ran its action. It now
+  gives the slot back and throws `OperationCanceledException` without starting the action.
+- `CaromMasseExtensions.ShotWithHedgingAsync`: an attempt that ended in an
+  `OperationCanceledException` of its own, such as an `HttpClient` timeout, was dropped when it
+  finished after the last hedge had been launched. With every attempt ending that way the caller
+  got `InvalidOperationException` ("Hedging completed with no attempts"). Such an attempt now
+  counts as a failed attempt wherever it finishes: one failure is thrown as it is, several come in
+  an `AggregateException`. A call where one attempt failed and another was dropped used to throw
+  the one failure alone, and now throws the `AggregateException` with both. A call where one
+  attempt returned a result `ShouldHedge` rejects and the last attempt ended in its own
+  cancellation used to return that result, and now throws the cancellation, as any other exception
+  already did. A `ShouldHedge` delegate that throws `OperationCanceledException` now comes in the
+  `AggregateException` too. Cancelling the caller's token still throws the cancellation, and the
+  losers a winning attempt cancels are still not reported.
+- `ShotWithHedgingAsync`: a `Masse.When` predicate that throws was recorded as a failed attempt.
+  The successful result was dropped, the remaining hedges went out, and the caller got an
+  `AggregateException` that blamed the dependency. The call now ends with the predicate's
+  exception, no further attempt starts, and the attempts still running are cancelled.
+
+### Changed - Carom
+
+- `Bounce.WithTimeout`, `Bounce<T>.WithTimeout` and the `timeout` parameter of `Carom.ShotAsync`
+  throw `ArgumentOutOfRangeException` for a timeout shorter than 1 millisecond or longer than
+  `int.MaxValue` milliseconds, counted in whole milliseconds. Those values were accepted before
+  and failed later. The runtime drops the fraction of a millisecond, so a timeout under 1 ms was a
+  timeout of zero: it raced the action and ended about one fast call in fifteen with
+  `TimeoutRejectedException` (measured, .NET 8). A timeout past the timer's limit, such as
+  `TimeSpan.MaxValue`, made every `ShotAsync` call throw `ArgumentOutOfRangeException` for a
+  parameter named `delay`. A timeout between `int.MaxValue` and 4,294,967,294 milliseconds (about
+  25 to 49.7 days) worked on .NET 8 and is rejected too, because older runtimes do not take it.
+  Zero and negative values were already rejected. The rule and the messages are the ones
+  `ResiliencePipelineBuilder.AddTimeout` has had since 2.2.0.
+- `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
+  27KB. The tested bound stays at 28KB. `Carom.Extensions.dll` is 60,928 bytes, the 59.5KB the
+  README already states.
+
 ### Changed - Carom.DependencyInjection
 
 - `ResiliencePipelineBuilder.AddFallback` throws `ArgumentNullException` for a null fallback
@@ -19,7 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ResiliencePipeline.ExecuteAsync(Func<Task<T>>)` and `ExecuteAsync(Func<Task>)` throw
   `ArgumentNullException` for a null action, as the overloads with a token do. They threw
   `NullReferenceException` from inside the pipeline, where a retry strategy retried it.
-
 - `AddFallback` on the asynchronous path: the fallback now answers for an
   `OperationCanceledException` that is not the caller's, such as the `TimeoutRejectedException`
   of a `Bounce` timeout in a retry added after it, or an `HttpClient` timeout. `ExecuteAsync`
@@ -42,63 +97,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   strategies see only the call that returns the task.
 - The README size for `Carom.DependencyInjection` is 24.5KB (25,088 bytes in Release). It said
   21.5KB, and the 2.2.0 build was already 24KB.
-### Changed - Carom
-
-- `Bounce.WithTimeout`, `Bounce<T>.WithTimeout` and the `timeout` parameter of `Carom.ShotAsync`
-  throw `ArgumentOutOfRangeException` for a timeout shorter than 1 millisecond or longer than
-  `int.MaxValue` milliseconds, counted in whole milliseconds. Those values were accepted before
-  and failed later. The runtime drops the fraction of a millisecond, so a timeout under 1 ms was a
-  timeout of zero: it raced the action and ended about one fast call in fifteen with
-  `TimeoutRejectedException` (measured, .NET 8). A timeout past the timer's limit, such as
-  `TimeSpan.MaxValue`, made every `ShotAsync` call throw `ArgumentOutOfRangeException` for a
-  parameter named `delay`. A timeout between `int.MaxValue` and 4,294,967,294 milliseconds (about
-  25 to 49.7 days) worked on .NET 8 and is rejected too, because older runtimes do not take it.
-  Zero and negative values were already rejected. The rule and the messages are the ones
-  `ResiliencePipelineBuilder.AddTimeout` has had since 2.2.0.
-- `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
-  27KB. The tested bound stays at 28KB.
-### Fixed - Carom.Extensions
-
-- `CaromCompartmentExtensions.ShotAsync` with a `Bounce` that has a timeout: a call that timed out
-  while it waited in the bulkhead queue kept its queue place, took the slot when one came free and
-  ran its action, after the caller had been given `TimeoutRejectedException`. The timeout now ends
-  the queue wait. The queue place is given back and the action is not started.
-- A bulkhead call whose token was cancelled while it was queued could still be handed the slot,
-  when the release came in the same moment as the cancellation, and then ran its action. It now
-  gives the slot back and throws `OperationCanceledException` without starting the action.
-- `CaromMasseExtensions.ShotWithHedgingAsync`: an attempt that ended in an
-  `OperationCanceledException` of its own, such as an `HttpClient` timeout, was dropped when it
-  finished after the last hedge had been launched. With every attempt ending that way the caller
-  got `InvalidOperationException` ("Hedging completed with no attempts"). Such an attempt now counts
-  as a failed attempt wherever it finishes: one failure is thrown as it is, several come in an
-  `AggregateException`. A call where one attempt failed and another was dropped used to throw the
-  one failure alone, and now throws the `AggregateException` with both. A call where one
-  attempt returned a result `ShouldHedge` rejects and the last attempt ended in its own cancellation used to return that
-  result, and now throws the cancellation, as any other exception already did. A `ShouldHedge`
-  delegate that throws `OperationCanceledException` now comes in the `AggregateException` too.
-  Cancelling the caller's token still throws the cancellation, and the losers a winning attempt cancels are still not
-  reported.
-- `ShotWithHedgingAsync`: a `Masse.When` predicate that throws was recorded as a failed attempt.
-  The successful result was dropped, the remaining hedges went out, and the caller got an
-  `AggregateException` that blamed the dependency. The call now ends with the predicate's
-  exception, no further attempt starts, and the attempts still running are cancelled.
-
-### Fixed - Carom
-
-- A result predicate (`WhenResult`, `shouldRetryResult`) that throws was taken for a failed
-  attempt, so `Carom.Shot` and `Carom.ShotAsync` ran an action that had already succeeded again,
-  up to the retry count, before the predicate's exception reached the caller. The action now runs
-  once and the predicate's exception goes to the caller as it is.
-- A retry predicate (`When`, `shouldBounce`) that throws replaced the exception the action threw.
-  It now counts as "do not retry", and the caller gets the action's exception. This also applies
-  where the predicate is handed on to core: `CaromHttpHandler`, the `Carom.Extensions` `Shot`
-  overloads and `AddRetry` in `Carom.DependencyInjection`.
-
-### Changed - Carom
-
-- `Carom.dll` is 28,160 bytes in Release, up from 27,648, so the README says 27.5KB where it said
-  27KB. The tested bound stays at 28KB. `Carom.Extensions.dll` is 60,928 bytes, the 59.5KB the
-  README already states.
 
 ## [2.2.0] - 2026-12-08
 
