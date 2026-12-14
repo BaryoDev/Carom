@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed - Carom.Extensions
+
+- `CaromAttemptTimeoutExtensions.ShotAsync` accepted an attempt timeout under 1 ms. The runtime
+  drops the fraction of a millisecond, so every try was cancelled at once and the call ended in
+  `TimeoutRejectedException` after the retries. It now throws `ArgumentOutOfRangeException` up
+  front, the rule `Bounce.WithTimeout` and `AddTimeout` already follow.
+
 ## [2.3.0] - 2026-12-14
 
 ### Fixed - Carom

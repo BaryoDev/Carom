@@ -275,5 +275,29 @@ namespace Carom.Extensions.Tests
                 action, Quick(0), TimeSpan.FromMilliseconds(int.MaxValue));
             Assert.Equal(1, result);
         }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(5000)]
+        public async Task AttemptTimeoutUnderOneMillisecond_IsRejectedUpFront(long ticks)
+        {
+            int calls = 0;
+            Func<CancellationToken, Task<int>> action = ct => { calls++; return Task.FromResult(1); };
+            var tooShort = TimeSpan.FromTicks(ticks);
+
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                CaromAttemptTimeoutExtensions.ShotAsync(action, Quick(3), tooShort));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                CaromAttemptTimeoutExtensions.ShotAsync(action, Bounce.For<int>(3).WithDelay(TimeSpan.Zero), tooShort));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                CaromAttemptTimeoutExtensions.ShotAsync(ct => Task.CompletedTask, Quick(3), tooShort));
+
+            Assert.Equal(0, calls);
+
+            // One millisecond is the smallest accepted value.
+            var result = await CaromAttemptTimeoutExtensions.ShotAsync(
+                action, Quick(0), TimeSpan.FromMilliseconds(1));
+            Assert.Equal(1, result);
+        }
     }
 }
